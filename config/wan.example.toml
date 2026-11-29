@@ -1,0 +1,22 @@
+schema_version = "video-edit-config/1.0"
+
+[wan]
+region = "cn-beijing"
+workspace_id = ""
+# 公开账号 ID，仅为用户声明，不代表已验证；空值表示未声明，不能用于未知提交的账号对账。
+account_id = ""
+api_key_env = "DASHSCOPE_API_KEY"
+inference_base_url = ""
+upload_base_url = ""
+endpoint_profile = "workspace"
+model = "wan3.0-video-prime"
+resolution = "720P"
+ratio = "adaptive"
+duration = -1
+prompt_extend = false
+watermark = false
+seed = 20261124
+
+[audio]
+use_wan_audio = true
+
