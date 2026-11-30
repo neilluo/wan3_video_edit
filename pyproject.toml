@@ -1,7 +1,7 @@
 [project]
 name = "video-object-edit-v2"
 version = "0.2.0"
-description = "独立运行引擎与双视觉角色编排的视频换物 Skill"
+description = "源码运行、六阶段编排的视频对象替换 Skill"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pydantic>=2,<3",

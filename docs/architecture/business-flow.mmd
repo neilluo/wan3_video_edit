@@ -1,0 +1,87 @@
+flowchart TB
+    start(["用户提出编辑要求<br/>完整原话；素材按分析停点提供"])
+    entry_kind{"新调用方式"}
+    run_config["run 生成入口：本地配置预检<br/>先于作业绑定与素材准备；不上传"]
+    generate_config["generate：本地配置预检<br/>先于生成关联与来源快照绑定；不上传"]
+    bind_generation["绑定生成作业与不可变来源快照<br/>原分析作业不变，原 Prompt 不重编译"]
+    intent["① 判断是否为视频编辑<br/>DeepSeek-Flash：只看原话"]
+    intent_result{"意图结果"}
+    rejected(["非视频编辑：拒绝执行<br/>不准备素材、不调用 Wan"])
+    intent_question["暂停：请用户确认是否编辑视频<br/>原标识 resume --choice edit / cancel"]
+    intent_stop{"停在 intent？"}
+    intent_done(["返回 INTENT_ACCEPTED<br/>仅完成意图阶段；无需素材"])
+    materials["② 本地素材准备<br/>登记原视频 / 参考图、绑定 hash、准备源帧"]
+    understanding["③ 看清编辑对象与要求<br/>Qwen4-Max：原话 + 源帧 + 参考图"]
+    semantics{"目标与证据是否明确？"}
+    question["暂停：展示证据图、问题和互斥选项<br/>必须由用户单选，不代选"]
+    answer{"用户选择"}
+    followup["补证一次<br/>补帧或局部放大；保留原证据"]
+    stop(["取消 / 证据仍不足 / 生成前硬错误<br/>停止并保留事实；不生成"])
+    post_issue(["生成后异常：保留原作业与提交事实<br/>原标识恢复 / 交付排障；不自动重发<br/>停止本地等待不等于取消云任务"])
+    contract["保存独立编辑合同<br/>改哪个、怎么改、哪些不变"]
+    understanding_stop{"停在 understanding？"}
+    understanding_done(["返回 UNDERSTOOD + 编辑合同<br/>没有 Prompt、没有上传、没有生成"])
+    compile["④ 确定性编译中文编辑简述与 Wan3 Prompt<br/>冻结 Plan、素材与证据绑定"]
+    generate_mode{"当前是否明确授权生成？"}
+    prompt_done(["返回 PLANNED + 中文 Prompt<br/>analyze / run --plan-only 到此停止"])
+    explicit["用户显式 generate --analysis-id<br/>核验分析作业的原 Plan / Prompt"]
+    preflight["⑤ 现有授权与请求冻结<br/>消费同一有效配置与凭据环境<br/>无预算门禁；READY 不构成生成授权"]
+    submit["上传原视频与参考图<br/>持久化提交意图；至多一次生成 POST"]
+    submission_result{"提交结果是否可确认？"}
+    unknown["SUBMISSION_UNKNOWN / RECONCILE<br/>保留原标识与提交意图；对账、不重发"]
+    wait["用已确认的 provider_task_id<br/>等待异步任务、下载生成视频"]
+    audio{"采用 Wan 音频？"}
+    wan_audio["校验生成视频及音轨"]
+    source_audio["复制原视频音轨到生成视频<br/>不重编码视频；校验时长与音视频包"]
+    delivered(["⑥ 技术交付 DELIVERED / CHECKS_PASSED<br/>视觉 NOT_REVIEWED；客户验收 PENDING"])
+
+    start --> entry_kind
+    entry_kind -->|analyze / run --plan-only：不读生成配置| intent
+    entry_kind -->|run 生成模式| run_config
+    run_config -->|配置预检通过| intent
+    run_config -->|失败：不准备素材| stop
+    intent --> intent_result
+    intent_result -->|NOT_VIDEO_EDIT| rejected
+    intent_result -->|UNCLEAR| intent_question
+    intent_question -->|edit| intent_stop
+    intent_question -->|cancel| stop
+    intent_result -->|VIDEO_EDIT| intent_stop
+    intent_stop -->|是| intent_done
+    intent_stop -->|否| materials
+    intent_done -->|原标识 resume --until understanding / prompt；补齐素材| materials
+    materials --> understanding
+    understanding --> semantics
+    semantics -->|有歧义| question
+    question --> answer
+    answer -->|选择业务选项：原标识 resume --choice| understanding
+    answer -->|取消| stop
+    semantics -->|缺证据且额度未用| followup
+    followup --> understanding
+    semantics -->|仍不足 / 硬错误| stop
+    semantics -->|明确| contract
+    contract --> understanding_stop
+    understanding_stop -->|是| understanding_done
+    understanding_stop -->|否| compile
+    understanding_done -->|原标识 resume --until prompt；复用合同| compile
+    compile --> generate_mode
+    generate_mode -->|只分析 / 只看 Prompt| prompt_done
+    generate_mode -->|run 生成模式| preflight
+    prompt_done -->|之后明确授权| explicit
+    explicit --> generate_config
+    generate_config -->|配置预检通过| bind_generation
+    generate_config -->|失败：不绑定生成作业| stop
+    bind_generation --> preflight
+    preflight -->|检查通过| submit
+    preflight -->|不通过| stop
+    submit --> submission_result
+    submission_result -->|不确定| unknown
+    submission_result -->|已确认 provider_task_id| wait
+    unknown -.->|仅获得可信 provider_task_id 后原标识恢复| wait
+    wait -->|成功下载| audio
+    wait -->|失败 / 下载失败| post_issue
+    audio -->|是（默认）| wan_audio
+    audio -->|否| source_audio
+    wan_audio -->|技术校验通过| delivered
+    source_audio -->|技术校验通过| delivered
+    wan_audio -->|校验失败| post_issue
+    source_audio -->|校验失败| post_issue

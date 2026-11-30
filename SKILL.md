@@ -23,14 +23,14 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
 
 支撑组件：`job_store.JobStore`（不可变记录、hash 绑定、进度/缓存）、`decision_session.DecisionSession`（待答问题/答案/重放）、`engine_client.TaskEngine`（底层引擎调用）、`prompt_journal.PromptJournal`（提示词日志）。编排器 `pipeline_controller.PipelineController` 负责阶段顺序、停点和跨阶段产物交接；语义理解、Prompt 编译、生成与交付由各阶段模块承担。
 
-所有阶段实现位于 `skills/video-edit/scripts/` 下同名模块中。
+所有阶段实现位于 `scripts/video_object_edit/stages/` 下同名模块中；编排实现位于 `application/`，底层引擎位于 `engine/`。两个 `scripts/` 入口仅负责调用对应的 CLI 实现。
 
 ## 路径
 
 - `<V2>`：本文件所在目录的真实绝对路径。
 - `<PROJECT>`：默认为 `<V2>` 父目录下的 `.video-object-edit-v2-work`。
 - `<PY>`：`<PROJECT>/.video-edit/.venv/bin/python`，本包锁定的 Python 3.12 环境。
-- `<PIPELINE>`：`<V2>/skills/video-edit/scripts/video_pipeline.py`。
+- `<PIPELINE>`：`<V2>/scripts/video_pipeline.py`。
 
 运行需要锁定依赖、FFmpeg/FFprobe 和可用且已登录的 qodercli；缺少任一项即停止，不自动安装、不复制凭据、不改全局配置。同目录 `video_edit.py` 是本地引擎，只用于诊断与登记；不要用它 plan-check/submit 走生成，那会绕过意图识别、客户选择和提示词日志。
 

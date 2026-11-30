@@ -1,6 +1,6 @@
 # 本地引擎调用
 
-对应 `skills/video-edit/scripts/video_edit.py`。业务入口是 video_pipeline.py，它通过 `pipeline_controller.PipelineController` 编排六个阶段（意图识别、素材准备、编辑理解、Prompt 编译、生成、交付）；本地引擎只负责素材登记、计划冻结、Wan 提交与下载事实。引擎调用由 `engine_client.TaskEngine` 封装。
+引擎入口为 `scripts/video_edit.py`，命令适配位于 `scripts/video_object_edit/engine/video_edit.py`。共享配置选路、解析与绑定核验位于 `engine/configuration.py`，Plan 持久化发布位于 `storage/job_store.py`。业务入口是 `scripts/video_pipeline.py`，由 `application/pipeline_controller.py` 编排六个阶段；子进程调用由 `adapters/engine_client.py` 的 TaskEngine / EngineCLI 封装，不绕过业务选择与授权。
 
 ## 环境与调用
 

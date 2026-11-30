@@ -1,0 +1,66 @@
+# Python 源码组织规范
+
+先读 `../AGENTS.md`。本目录保持源码运行，不修改 `tool.uv.package = false`，不注入 sys.path、不增加旧模块名兼容层。
+
+## 固定职责
+
+`video_pipeline.py`、`video_edit.py` 仅为两个命令入口；真正实现放在 `video_object_edit/`，入口不重导出内部 API。
+
+| 位置 | 职责与现有模块 |
+|---|---|
+| `video_object_edit/contracts.py` | 合同、Plan、错误类型与纯粹的语义校验 / Prompt 渲染 |
+| `video_object_edit/application/` | `video_pipeline` 入口装配与作业生命周期；`pipeline_controller` 固定顺序；`pipeline_state` 作业参数；`confirmed_plan` 已确认来源快照 |
+| `video_object_edit/stages/` | 六个具体业务阶段，各自只处理其输入、输出与停止条件 |
+| `video_object_edit/storage/` | `state` 文件原语；`job_store` 作业上下文、Plan 发布、产物绑定与冻结配置 / 修订读取；`decision_session` 冻结问题、答案与重放 |
+| `video_object_edit/adapters/` | `engine_client` 引擎子进程；`pipeline_vision` qodercli 协议；`wan` 供应商网络、一次提交与只读冻结核验 |
+| `video_object_edit/media/` | `media` 媒体探测 / 音视频处理；`pipeline_evidence` 真实帧、证据图与附图选择 |
+| `video_object_edit/engine/` | `video_edit` 底层 CLI 命令；`configuration` 统一配置；`runtime` 延迟模块加载、错误与绝对路径边界 |
+| `video_object_edit/observability/` | `pipeline_log` 事件与耗时；`prompt_log` 安全文本追加；`prompt_journal` 业务事件留痕 |
+
+不得把新代码塞进与职责不符的模块，也不为行数或对称性建空层；确有新的职责时先说明所有者与依赖。
+模块名保持业务含义；不再使用 `skills/video-edit/scripts/` 或新建 `utils/common/core` 收纳杂项。
+
+## 新功能与修改落点
+
+- 先按 [开发流程](../docs/AGENTS.md#完整开发流程)明确需求与 Spec；按上表定位功能所有者，优先修改现有职责模块。
+- 跨模块功能分别落入对应模块；在实施计划中写清生产者、消费者、输入输出与依赖，不能把整个功能塞进 CLI 或共享存储上下文。
+- 新增模块前说明现有模块为何不能承担、边界与依赖方向；不为功能名称、文件大小或对称性另建一层。
+- 涉及 CLI、JSON 字段、hash 输入、路径或冻结 / 恢复语义的变更，先在 Spec 中明确影响和处理方式，不借命名整理静默迁移。
+- 修改完成按 Spec 或已明确的小范围要求逐项复核、验收并同步受影响的现行说明；Spec 的状态与关闭规则只维护在文档规范中。
+
+## 依赖与实现
+
+- 包内使用包限定导入，如 `from video_object_edit.storage import state`；函数内延迟导入也必须限定到真实实现模块。
+- `contracts` 不依赖编排、阶段、网络与存储。Prompt 阶段保持确定性，不增加模型调用或文件副作用。
+- 编排负责顺序、停点与产物交接；阶段负责具体业务；供应商请求和凭据留在 Wan 适配器，媒体事实留在媒体模块。
+- 冻结配置与修订读取归 `storage/job_store`，共享配置实现归 `engine/configuration`，Plan 发布归存储；阶段、作业与适配器不借用 `engine/video_edit` 的命令实现。配置与 Wan 的具体能力 / 绑定核验保持函数内加载；不同安全时点不因去重而合并，不宣称供应商已可替换。
+- 不为了去重把不同安全边界的路径 / JSON / 错误处理合并；先核实签名、默认值与调用时机，再决定是否提取。
+- 保持引擎 doctor 的延迟依赖加载；依赖缺失应能诊断，不把所有第三方库提前导入引擎入口。
+- EngineCLI 固定调用 `scripts/video_edit.py`，沿用同一解释器与现有登录 shell 机制，不拼接用户文本为 shell 命令。
+- 资源位置以真实源码路径为依据；移动后必须核实引擎 PLUGIN 与 Wan CONFIG_DIR 都指向仓库 config，不靠深度猜测。
+
+## 命名与持久化
+
+- `target` CLI 参数是完整原话；编辑合同的 `target_description` 是已识别的可见对象，两者不能互换。
+- `product` CLI 参数与 `product_hash` 表示参考图；manifest / Wan 对应 `reference`，不要误当成另一素材。
+- checkpoint 的 phase 是流水线进度；任务状态与供应商 status 是独立事实，不用可修改的显示状态推断可否再提交。
+- 新局部变量采用业务名称；既有 CLI 参数、JSON 键、hash 输入和缓存身份不得随命名整理静默变更。
+- JobStore 写入根显式：`write(name)` 写任务目录 `v2/name`，`write_job(name)` 写作业目录 `job.root/name`；无旧布尔参数或 `read` 兼容 shim。已持久化路径、JSON 键与 hash 输入不可随接口整理静默迁移，修正须单独验证。
+- 确认来源、问题 / 答案、Plan、配置与提交记录保持不可变；旧兼容字段不是活动授权或金额限制。
+- 新代码默认不加注释；只解释无法从名称推断的边界差异，不用注释代替明确接口。
+
+## 本地检查
+
+继承开发阶段禁止自动化测试的约定；不添加测试目录、测试脚本或 CI 流水线。
+允许通过锁定解释器做源码编译、导入、CLI help 与已授权的非收费诊断，必须区分这些结果与业务效果。
+
+```bash
+(cd "$V2/scripts" && "$PY" -B -c 'from pathlib import Path; import importlib; files = sorted(Path("video_object_edit").rglob("*.py")); [(compile(p.read_text(), str(p), "exec"), importlib.import_module(".".join(p.with_suffix("").parts[:-1] if p.name == "__init__.py" else p.with_suffix("").parts))) for p in files]; print("SOURCE_COMPILE_IMPORT_OK", len(files))')
+"$PY" -B "$V2/scripts/video_pipeline.py" analyze --help
+"$PY" -B "$V2/scripts/video_pipeline.py" resume --help
+"$PY" -B "$V2/scripts/video_pipeline.py" generate --help
+"$PY" -B "$V2/scripts/video_edit.py" config-check --help
+```
+
+目录迁移还需核对旧模块与新模块的函数 / 类内容、动态导入、两个入口和资源目录；不只看文件数或退出码。
+运行素材分析或生成前另看 SKILL 的阶段与授权边界；本地检查不得悄悄执行模型、上传或 Wan 生成。

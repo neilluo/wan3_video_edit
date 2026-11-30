@@ -1,6 +1,6 @@
 # 运行细节
 
-对应 `skills/video-edit/scripts/video_pipeline.py`。业务入口只有这一个；本地引擎命令见 engine-runtime.md。
+业务入口为 `scripts/video_pipeline.py`，实现位于 `scripts/video_object_edit/application/video_pipeline.py`。本地引擎命令见 engine-runtime.md。
 
 ## 阶段与模块
 
@@ -15,7 +15,7 @@
 | 生成 | `generation_stage.py` | `GenerationService` |
 | 交付 | `delivery_stage.py` | `DeliveryService` |
 
-支撑组件：`job_store.JobStore`（不可变记录、hash 绑定）、`decision_session.DecisionSession`（待答/答案/重放）、`engine_client.TaskEngine`（底层引擎调用）、`prompt_journal.PromptJournal`（提示词日志）。
+阶段模块位于 `scripts/video_object_edit/stages/`。支撑组件按职责归入 `storage/`（JobStore、DecisionSession）、`adapters/`（TaskEngine / EngineCLI）和 `observability/`（PromptJournal）；完整代码导航见 [架构概览](../docs/architecture/overview.md)。
 
 ## 运行环境
 
@@ -102,7 +102,7 @@
 6. 重复同一指令幂等恢复；不同配置指纹不匹配时硬停。
 7. 已提交或 `SUBMISSION_UNKNOWN` 不换身份重发，只用原 ref 对账。
 8. 新 GENERATE 任务安全 prepare 并登记分析合同引用的全部 FrameID（缺帧补抽同一真实 PTS 并校验 hash，不伪造 metadata、不修改旧 manifest）。
-9. 发布原 Prompt 的 Plan（`video_edit.publish_frozen_plan`），不调用 Qwen/DeepSeek。
+9. 通过 `storage.job_store.publish_frozen_plan` 发布原 Prompt 的 Plan，不调用 Qwen/DeepSeek。
 
 普通分析 `resume` 不会提交生成。`run`（不带 `--plan-only`）保留全流程能力，复用同一组阶段实现。
 
