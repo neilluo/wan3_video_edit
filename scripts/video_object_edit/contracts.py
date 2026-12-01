@@ -218,7 +218,7 @@ OptionLabel = _text(80)
 OptionDescription = _text(300)
 QuestionText = _text(300)
 MissingEvidenceText = _text(500)
-ContractFrames = Annotated[list[FrameID], Field(min_length=1, max_length=12)]
+ContractFrames = Annotated[list[FrameID], Field(min_length=1, max_length=17)]
 ContractTexts = Annotated[list[ContractText], Field(max_length=12)]
 
 
@@ -235,7 +235,9 @@ class EditContract(StrictModel):
     replacement_description: ContractText
     unchanged_objects: ContractTexts
     preserve_requirements: Annotated[list[ContractText], Field(min_length=1, max_length=12)]
-    temporal_behavior: ContractText
+    source_state: ContractText
+    target_state: ContractText
+    allowed_changes: Annotated[list[ContractText], Field(min_length=1, max_length=6)]
     occlusion_behavior: ContractText
     source_effects: Annotated[list[SourceEffect], Field(max_length=12)]
     avoid: ContractTexts
@@ -343,13 +345,15 @@ def compile_generation_prompt(contract: dict) -> str:
         _sentence(f'编辑视频1，仅将{_phrase(value.target_description)}替换为图1中的{_phrase(value.replacement_description)}'),
         _sentence(value.reference_usage),
     ]
+    parts.append(_sentence('允许的改动仅限于：' + '；'.join(_phrase(change) for change in value.allowed_changes)))
+    parts.append(_sentence('替换后的状态与动作：' + _phrase(value.target_state)))
     parts.extend(_sentence(requirement) for requirement in value.preserve_requirements)
-    parts.extend([_sentence(value.occlusion_behavior), _sentence(value.temporal_behavior)])
+    parts.append(_sentence(value.occlusion_behavior))
     if value.unchanged_objects:
-        parts.append(_sentence('、'.join(_phrase(item) for item in value.unchanged_objects) + '均保持视频1原样，不做修改，客户明确允许的局部握持或接触调整除外'))
+        parts.append(_sentence('、'.join(_phrase(item) for item in value.unchanged_objects) + '均保持视频1原样；如涉及这些对象的变化，也只限于上述明确允许的范围'))
     if value.source_effects:
-        parts.append(_sentence('保留视频1原有的' + '、'.join(_phrase(effect.description) for effect in value.source_effects)))
-    parts.append(_sentence('除修改目标及客户明确允许的局部握持或接触调整外，画面中的人物、动作、其他物体、背景、光线、镜头运动、切镜位置和视频时长都与视频1保持一致'))
+        parts.append(_sentence('仅在视频1原有的出现阶段、位置和样式保留' + '、'.join(_phrase(effect.description) for effect in value.source_effects) + '，不在其他阶段新增'))
+    parts.append(_sentence('上述明确允许的改动以外，画面中的人物、动作、其他物体、背景、光线、镜头运动、切镜位置和视频时长都与视频1保持一致'))
     if value.avoid:
         parts.append(_sentence('不出现' + '、'.join(_phrase(item) for item in value.avoid)))
     prompt = ''.join(parts)
@@ -367,9 +371,11 @@ def render_edit_brief(contract: dict) -> str:
         f'判断依据：{value.identity_basis}',
         f'参考图用法：{value.reference_usage}',
         f'替换后外观：{value.replacement_description}',
+        f'源状态（仅供核对）：{value.source_state}',
+        f'目标状态：{value.target_state}',
+        f'允许改动：{"；".join(value.allowed_changes)}',
         f'需要保持：{"；".join(value.preserve_requirements)}',
         f'遮挡关系：{value.occlusion_behavior}',
-        f'动作与时序：{value.temporal_behavior}',
         f'不改动的对象：{"、".join(_phrase(item) for item in value.unchanged_objects) or "无"}',
         f'原有特效：{"、".join(_phrase(effect.description) for effect in value.source_effects) or "未发现"}',
         f'避免出现：{"、".join(_phrase(item) for item in value.avoid) or "无"}',
@@ -377,7 +383,7 @@ def render_edit_brief(contract: dict) -> str:
 
 
 class Plan(StrictModel):
-    schema_version: Literal['video-edit/2.1'] = 'video-edit/2.1'
+    schema_version: Literal['video-edit/2.2'] = 'video-edit/2.2'
     revision: PositiveInt
     source_hash: Hash
     generation_origin: Literal['generated'] = 'generated'
@@ -409,6 +415,31 @@ class Plan(StrictModel):
             if self.prompt != compile_generation_prompt(contract):
                 raise ValueError('Plan prompt differs from the compiled edit contract')
         return self
+
+
+class _FrozenEditContract21(StrictModel):
+    target_scope: Literal['object', 'component', 'group']
+    target_description: ContractText
+    identity_basis: ContractText
+    reference_usage: ContractText
+    replacement_description: ContractText
+    unchanged_objects: ContractTexts
+    preserve_requirements: Annotated[list[ContractText], Field(min_length=1, max_length=12)]
+    temporal_behavior: ContractText
+    occlusion_behavior: ContractText
+    source_effects: Annotated[list[SourceEffect], Field(max_length=12)]
+    avoid: ContractTexts
+    evidence_frame_ids: ContractFrames
+
+    @field_validator('unchanged_objects', 'source_effects', 'avoid', mode='before')
+    @classmethod
+    def normalize_empty_lists(cls, value):
+        return [] if value is None else value
+
+
+class _FrozenPlan21(Plan):
+    schema_version: Literal['video-edit/2.1'] = 'video-edit/2.1'
+    edit_contract: _FrozenEditContract21
 
 
 _MODELS = {'Config': Config, 'Plan': Plan, 'EditContract': EditContract,
@@ -490,6 +521,9 @@ def validate(name: str, data: Any, *, context: dict | None = None) -> dict:
     model = _MODELS.get(name) if isinstance(name, str) else None
     if model is None:
         raise VideoEditError('UNKNOWN_SCHEMA', 'Unknown schema name')
+    if (name == 'Plan' and (context or {}).get('_frozen_plan_token') is _FROZEN_PLAN_TOKEN
+            and isinstance(data, dict) and data.get('schema_version') == 'video-edit/2.1'):
+        model = _FrozenPlan21
     try:
         result = model.model_validate(data, context=context or {}).model_dump(mode='json')
     except VideoEditError:

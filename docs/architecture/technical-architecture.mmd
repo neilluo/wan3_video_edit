@@ -24,7 +24,7 @@ flowchart TB
         media["本地媒体处理<br/>media.py / FFmpeg / FFprobe / PyAV<br/>素材登记、真实 PTS / FrameID、证据图"]
         wan["wan.py / httpx<br/>上传、单次生成 POST、轮询、下载"]
     end
-    qoder["已登录的 qodercli<br/>意图：DeepSeek-Flash（纯文本）<br/>理解：Qwen4-Max（原话 + 证据 PNG）"]
+    qoder["已登录的 qodercli<br/>意图：DeepSeek-Flash（纯文本）<br/>Qwen4-Max：编辑理解 / 必要澄清"]
     oss["DashScope 上传策略 / OSS<br/>原视频与参考图"]
     cloud["DashScope / Wan 异步生成<br/>示例配置：wan3.0-video-prime"]
     disk[("本地 .video-edit<br/>pipelines / tasks / JSON 产物<br/>素材、证据、Prompt、日志、视频")]

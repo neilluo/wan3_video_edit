@@ -34,7 +34,7 @@ _RESERVED = {'engine', 'assets', 'frames', 'runs', 'manifest.json', '.lock',
              'state.json', 'plan.json', 'config.snapshot.json', 'ledger.json',
              'inspect.json', 'repair.json'}
 _PNG = b'\x89PNG\r\n\x1a\n'
-_VERSION = 'v2-evidence/1'
+_VERSION = 'v2-evidence/2'
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -646,7 +646,8 @@ def _publication(package, task, image, result, *, logger, emit_ready):
 
 def build_evidence(task: Path, role: str, output_dir: Path, *,
                    engine_run: Callable[[list[str]], dict], max_frames: int = 8,
-                   workers: int = 2, requests: list[dict] | None = None, logger=None) -> dict:
+                   workers: int = 2, requests: list[dict] | None = None, logger=None,
+                   sampling: dict | None = None) -> dict:
     """Return one immutable PNG plus FrameID-bound mappings and honest coverage.
 
     Invalid arguments raise ValueError; existing state/media boundary errors
@@ -697,6 +698,16 @@ def build_evidence(task: Path, role: str, output_dir: Path, *,
             raise VideoEditError('ARTIFACT_MISMATCH', 'input bytes changed during evidence construction')
     context = _context(current, infos)
     coverage = _coverage(main, infos, specs, requests is not None)
+    if sampling is not None:
+        selected_pts = coverage['per_asset']['source']['sampled_pts']
+        segments = [{**segment, 'sampled_pts': [point for point in selected_pts
+                     if segment['first_pts'] <= point <= segment['last_pts']]}
+                    for segment in sampling['segments']]
+        coverage['visual_segment_sampling'] = {
+            **sampling, 'segments': segments,
+            'covered_segments': sum(bool(segment['sampled_pts']) for segment in segments),
+            'omitted_segments': sum(not segment['sampled_pts'] for segment in segments)}
+        coverage['mode'] = 'visual_change_overview'
     panels, frames = _panels(task, current, infos, specs, native_full=True)
     image = _mosaic_compact(panels, frames)
     bindings = {'schema_version': _VERSION, 'role': role, 'max_frames': max_frames,
@@ -722,11 +733,13 @@ def _mosaic_compact(panels, frames, *, max_long_edge=2000):
     n = len(panels)
     if n == 0:
         raise ValueError('compact mosaic requires at least one panel')
-    columns = 1 if n <= 2 else (2 if n <= 4 else 3)
-    rows = math.ceil(n / columns)
     header_h = 50
     raw_tile_w = max(image.shape[1] for image in panels)
     raw_tile_h = max(image.shape[0] for image in panels) + header_h
+    columns = min(range(1, n + 1), key=lambda count: (
+        abs(math.log(count * raw_tile_w / (math.ceil(n / count) * raw_tile_h)))
+        + 0.1 * (count * math.ceil(n / count) - n) / n, count))
+    rows = math.ceil(n / columns)
     grid_w0 = columns * raw_tile_w
     grid_h0 = rows * raw_tile_h
     scale = min(1.0, max_long_edge / grid_h0 if grid_h0 > 0 else 1.0,

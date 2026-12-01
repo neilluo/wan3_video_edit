@@ -14,9 +14,13 @@ from video_object_edit.media.pipeline_evidence import build_evidence
 from video_object_edit.storage import state
 
 _IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
-_PLANNING_VERSION = 'grounded-edit-contract/21'
+_PLANNING_VERSION = 'grounded-edit-contract/37'
 _MAX_PLANNING_ATTEMPTS = 3
 _MAX_EDIT_CHOICES = 2
+_SAMPLING = {'version': 'visual-change-mad/1', 'thumbnail_size': 64, 'threshold': 0.12,
+             'merge_seconds': 0.15, 'simple_source_frames': 7, 'complex_source_frames': 16,
+             'supplement_source_frames': 17, 'mosaic_long_edge': 2000,
+             'allocation': 'segment_centres_then_change_peaks_then_farthest/1'}
 _CANCEL_OPTION = {'id': 'cancel', 'label': '取消', 'description': '不生成，结束本任务；不上传、不提交、不扣费'}
 _RETRY_OPTION = {'id': 'retry', 'label': '重新分析',
                  'description': '重新做一次画面分析（会再次调用视觉模型，不调用 Wan、不产生生成费用）'}
@@ -50,12 +54,12 @@ def _read(path, default=None):
         raise
 
 
-def _planning_identity(vision, role='edit_understanding'):
+def _planning_identity(vision):
     from video_object_edit.adapters.pipeline_vision import MODEL_VERIFICATION_VERSION
-    return {'version': _PLANNING_VERSION, 'role': role, 'model': vision.model,
+    return {'version': _PLANNING_VERSION, 'role': 'edit_understanding', 'model': vision.model,
             'model_verification': MODEL_VERIFICATION_VERSION,
             'max_output_tokens': vision.max_output_tokens,
-            'instruction_hash': vision.instruction_hash(role)}
+            'instruction_hash': vision.instruction_hash('edit_understanding'), 'evidence_sampling': dict(_SAMPLING)}
 
 
 def _has_incremental_requests(requests, evidence):
@@ -82,11 +86,21 @@ def _rgb_catalog(task, asset_id):
         _fail('ARTIFACT_MISMATCH')
     groups = {}
     conversion = set()
+    changes = []
+    previous = None
+    cv2 = media._dependency('cv2')
     for frame in media.iter_frames(str(task), asset_id):
         image = np.ascontiguousarray(frame['image'])
         rgb_hash = hashlib.sha256(str(image.shape).encode() + image.tobytes()).hexdigest()
         groups.setdefault(rgb_hash, []).append(frame['pts'])
         conversion.add(str(frame.get('rgb_conversion', 'decoder_default')))
+        size = _SAMPLING['thumbnail_size']
+        thumbnail = cv2.resize(image, (size, size), interpolation=cv2.INTER_AREA).astype(np.int16)
+        if previous is not None:
+            score = float(np.abs(thumbnail - previous).mean()) / 255.0
+            if score >= _SAMPLING['threshold']:
+                changes.append({'pts': frame['pts'], 'score': round(score, 6)})
+        previous = thumbnail
     if state.hash_file(str(Path(task) / asset['path'])) != digest:
         _fail('ARTIFACT_MISMATCH')
     expected = [p['pts'] if isinstance(p, dict) else p for p in asset['metadata']['pts_index']]
@@ -95,7 +109,51 @@ def _rgb_catalog(task, asset_id):
         _fail('FRAME_CATALOG_MISMATCH')
     return {'asset_hash': digest, 'frame_count': len(actual), 'rgb_conversion': sorted(conversion),
             'groups': [{'rgb_sha256': key, 'pts': values} for key, values in groups.items()],
-            'scope': 'exact equality of all native decoded RGB pixels; not semantic or audio equivalence'}
+            'visual_change_candidates': changes, 'sampling_parameters': dict(_SAMPLING),
+            'scope': 'exact RGB equality and numerical change candidates; not semantic shots or audio equivalence'}
+
+
+def _catalog_sampling(catalog, metadata):
+    from bisect import bisect_left
+
+    points = [frame['pts'] if isinstance(frame, dict) else frame for frame in metadata['pts_index']]
+    tick = metadata['time_base'][0] / metadata['time_base'][1]
+    candidates = []
+    for change in catalog.get('visual_change_candidates', []):
+        if candidates and (change['pts'] - candidates[-1]['pts']) * tick <= _SAMPLING['merge_seconds']:
+            if change['score'] > candidates[-1]['score']:
+                candidates[-1] = change
+        else:
+            candidates.append(change)
+    boundaries = [0, *sorted({bisect_left(points, change['pts']) for change in candidates}), len(points)]
+    boundaries = sorted(set(boundaries))
+    scores = {change['pts']: change['score'] for change in candidates}
+    segments = []
+    for first, after in zip(boundaries, boundaries[1:]):
+        if first == after:
+            continue
+        segments.append({'first_pts': points[first], 'last_pts': points[after - 1],
+                         'representative_pts': points[(first + after - 1) // 2],
+                         'change_score': scores.get(points[first], 0.0)})
+    selected = {points[0], points[-1]}
+    desired = selected | {segment['representative_pts'] for segment in segments}
+    budget = (_SAMPLING['simple_source_frames'] if len(desired) <= _SAMPLING['simple_source_frames']
+              else _SAMPLING['complex_source_frames'])
+    for segment in sorted(segments, key=lambda value: (-value['change_score'],
+                          -(value['last_pts'] - value['first_pts']), value['first_pts'])):
+        if len(selected) == budget:
+            break
+        selected.add(segment['representative_pts'])
+    for change in sorted(candidates, key=lambda value: (-value['score'], value['pts'])):
+        if len(selected) == budget:
+            break
+        selected.add(change['pts'])
+    while len(selected) < min(budget, len(points)):
+        selected.add(max((point for point in points if point not in selected),
+                         key=lambda point: (min(abs(point - existing) for existing in selected), -point)))
+    sampling = {'parameters': dict(_SAMPLING), 'segments': segments,
+                'scope': 'numerical visual-change segments, not confirmed shots or exhaustive action states'}
+    return [{'asset_id': 'source', 'pts': point} for point in sorted(selected)], sampling
 
 
 def _frame_claims(value):
@@ -171,9 +229,9 @@ class EditUnderstandingService:
                                     'output_tokens': metrics.get('output_tokens'),
                                     'wall_ms': metrics.get('wall_ms'), 'cached': cached})
 
-    def review(self, payload, *, requests=None, cache_key=None, evidence_override=None, max_frames=8):
-        role = 'edit_understanding'
-        key = cache_key or role
+    def review(self, payload, *, requests=None, cache_key=None, evidence_override=None, max_frames=8,
+               sampling=None):
+        key = cache_key or 'edit_understanding'
         if not _IDENTIFIER.fullmatch(key):
             _fail('INVALID_ARGUMENT')
         client = self._ensure_vision()
@@ -187,7 +245,8 @@ class EditUnderstandingService:
             from video_object_edit.adapters.pipeline_vision import verify_model_identity
             binding = response.get('input_binding', {})
             if (not isinstance(binding, dict)
-                    or binding.get('role') != role or binding.get('payload_sha256') != state.fingerprint(payload)
+                    or binding.get('role') != 'edit_understanding'
+                    or binding.get('payload_sha256') != state.fingerprint(payload)
                     or binding.get('evidence_sha256') != evidence['image_sha256']
                     or evidence_override is not None and evidence != evidence_override):
                 _fail('EVIDENCE_BINDING_MISMATCH')
@@ -210,13 +269,14 @@ class EditUnderstandingService:
             self._record_call(key, cached.get('metrics'), cached=True)
             return cached['value'], cached['evidence']
         if requests is not None:
-            if not isinstance(requests, list) or len(requests) > 7:
+            if not isinstance(requests, list) or len(requests) > _SAMPLING['supplement_source_frames']:
                 _fail('NEEDS_EVIDENCE')
             requests = [{k: v for k, v in request.items() if k != 'region' or v is not None}
                         for request in requests]
         evidence = evidence_override if evidence_override is not None else build_evidence(
-            self.task, role, self.task / 'v2' / f'{key}-evidence',
-            engine_run=self._evidence_call, max_frames=max_frames, workers=2, requests=requests, logger=self.logger)
+            self.task, 'edit_understanding', self.task / 'v2' / f'{key}-evidence',
+            engine_run=self._evidence_call, max_frames=max_frames, workers=2, requests=requests,
+            logger=self.logger, sampling=sampling)
         self.store.bind(Path(evidence['image_path']))
         if evidence.get('metadata_path'):
             self.store.bind(Path(evidence['metadata_path']))
@@ -224,8 +284,8 @@ class EditUnderstandingService:
         queued = time.monotonic()
         with self.semaphore:
             wait = time.monotonic() - queued
-            with self.logger.span('vision', role=role, attempt=1, queue_seconds=wait) as annotate:
-                response = client.run(role, payload, evidence, task_id=self.cp['task_id'], attempt=1)
+            with self.logger.span('vision', role='edit_understanding', attempt=1, queue_seconds=wait) as annotate:
+                response = client.run('edit_understanding', payload, evidence, task_id=self.cp['task_id'], attempt=1)
                 annotate.annotate(metrics=response.get('metrics'), image_sha256=evidence['image_sha256'])
         non_secret(response)
         if (state.fingerprint(payload) != payload_hash
@@ -257,7 +317,7 @@ class EditUnderstandingService:
 
     def _planning_context(self):
         client = self._ensure_vision()
-        current = _planning_identity(client, 'edit_understanding')
+        current = _planning_identity(client)
         path = self.task / 'v2' / 'planning-context.json'
         previous = _read(path)
         if previous is not None and previous != current:
@@ -330,9 +390,10 @@ class EditUnderstandingService:
             followup_evidence = build_evidence(
                 self.task, 'edit_understanding', self.task / 'v2' / (followup_key + '-evidence'),
                 engine_run=self._evidence_call, max_frames=len(source_frames) + 2, workers=2,
-                requests=requests_all, logger=self.logger)
+                requests=requests_all, logger=self.logger,
+                sampling=payload['numeric_observations'].get('visual_sampling'))
         else:
-            followup_evidence = None
+            followup_evidence = _read(self.task / 'v2' / (followup_key + '.json'))['evidence']
         value2, evidence2 = self.review(payload, cache_key=followup_key,
                                         evidence_override=followup_evidence)
         if value2.get('status') == 'NEEDS_EVIDENCE':
@@ -372,8 +433,8 @@ class EditUnderstandingService:
         self._round_questions += 1
         return result
 
-    def _ambiguous_ready(self, value):
-        return (value['status'] == 'READY' and not self.decisions.answers()
+    def _ambiguous_ready(self, value, *, applied=None):
+        return (value['status'] == 'READY' and applied is None
                 and len(value.get('matching_items') or []) >= 2
                 and not value.get('target_specified_by_request'))
 
@@ -474,15 +535,21 @@ class EditUnderstandingService:
         catalog = self.catalog('source')
         groups = catalog['groups']
         requests = None
+        sampling = None
+        max_frames = 8
         if 1 <= len(groups) <= 6:
             last_pts = max(pts for group in groups for pts in group['pts'])
             selected = {group['pts'][-1] if last_pts in group['pts'] else group['pts'][0] for group in groups}
             selected.add(min(pts for group in groups for pts in group['pts']))
             requests = [{'asset_id': 'source', 'pts': pts} for pts in sorted(selected)]
         meta = manifest['assets']['source']['metadata']
+        if requests is None:
+            requests, sampling = _catalog_sampling(catalog, meta)
+            max_frames = len(requests) + 1
         observed = {'frame_count': catalog['frame_count'], 'unique_native_rgb_groups': len(groups),
-            'scope': catalog.get('scope'), 'all_distinct_rgb_groups_represented': requests is not None,
-            'equivalent_frames': groups if requests is not None else [],
+            'scope': catalog.get('scope'), 'all_distinct_rgb_groups_represented': 1 <= len(groups) <= 6,
+            'visual_sampling': sampling,
+            'equivalent_frames': groups if 1 <= len(groups) <= 6 else [],
             'rule': 'Exact RGB equality is script-measured; it does not replace reading each distinct image or prove audio alignment.'}
         payload = {
             'schema': schema('EditUnderstandingOutput'),
@@ -502,18 +569,47 @@ class EditUnderstandingService:
                 'frame_requests': 'NEEDS_EVIDENCE 时恰好一个 {time_seconds, region}',
                 'missing_evidence': 'NEEDS_EVIDENCE 时缺什么画面',
                 'reason': '简短中文理由'}}
+        previous_answers = self.decisions.answers(through_sequence=self._round_base)
+        previous_evidence = None
+        if previous_answers:
+            payload['user_answers'] = previous_answers
+            pending = next(pending for pending, answer in reversed(self.decisions.decisions)
+                           if pending['kind'] == 'EDIT_CHOICE' and answer is not None
+                           and pending['sequence'] <= self._round_base)
+            for cached_path in sorted((self.task / 'v2').glob('edit-understanding-*.json')):
+                cached = _read(cached_path)
+                evidence_record = cached.get('evidence', {}) if isinstance(cached, dict) else {}
+                if (evidence_record.get('image_path') == pending['image_path']
+                        and evidence_record.get('image_sha256') == pending['image_sha256']):
+                    self.store.require_bound(cached_path)
+                    previous_evidence = evidence_record
+                    break
+            if previous_evidence is None:
+                _fail('EVIDENCE_BINDING_MISMATCH')
         base_key = ('edit-understanding-' + state.fingerprint(identity)[:16]
-                    + (f'-r{self.planning_attempt}' if self.planning_attempt else ''))
-        current_key = base_key
+                    + (f'-r{self.planning_attempt}' if self.planning_attempt else '')
+                    + ('-a' + state.fingerprint(previous_answers)[:12] if previous_answers else ''))
+        evidence = previous_evidence
+        if evidence is None:
+            evidence = build_evidence(
+                self.task, 'edit_understanding', self.task / 'v2' / (base_key + '-evidence'),
+                engine_run=self._evidence_call, max_frames=max_frames, workers=2,
+                requests=requests, logger=self.logger, sampling=sampling)
         current_payload = payload
-        applied = None
-        raw, evidence = self.review(current_payload, requests=requests, cache_key=base_key, max_frames=8)
+        current_key = base_key
+        applied = previous_answers[-1]['option_id'] if previous_answers else None
+        raw, evidence = self.review(current_payload, cache_key=current_key, evidence_override=evidence)
         manifest = self.store.manifest()
         value = self._checked_understanding(raw, evidence)
-        while value['status'] != 'READY' or self._ambiguous_ready(value):
+        if value['status'] == 'READY' and applied is not None and value.get('applied_option_id') != applied:
+            _fail('USER_CHOICE_NOT_APPLIED')
+        while value['status'] != 'READY' or self._ambiguous_ready(value, applied=applied):
             if value['status'] == 'NEEDS_EVIDENCE':
-                current_key = base_key + '-followup'
-                raw, evidence = self._followup(value, evidence, base_key, current_payload, manifest)
+                followup_base = base_key + '-e' + state.fingerprint({
+                    'request': value['frame_requests'], 'answers': current_payload.get('user_answers', []),
+                    'evidence': evidence['image_sha256']})[:10]
+                current_key = followup_base + '-followup'
+                raw, evidence = self._followup(value, evidence, followup_base, current_payload, manifest)
                 manifest = self.store.manifest()
                 value = self._checked_understanding(raw, evidence)
                 if (value['status'] == 'READY' and applied is not None
@@ -525,7 +621,7 @@ class EditUnderstandingService:
             choice = (self._entity_choice(value, evidence) if value['status'] == 'READY'
                       else self._edit_choice(value, evidence))
             applied = choice[0]
-            answers = self.decisions.answers()
+            answers = self.decisions.answers(through_sequence=self._round_base + self._round_questions)
             current_payload = {**payload, 'user_answers': answers}
             current_key = base_key + '-a' + state.fingerprint(answers)[:12]
             raw, evidence = self.review(current_payload, cache_key=current_key, evidence_override=evidence)

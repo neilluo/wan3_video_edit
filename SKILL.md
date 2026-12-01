@@ -15,7 +15,7 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
 | 阶段 | 实现模块 | 输入 | 输出 |
 |---|---|---|---|
 | 意图识别 | `intent_stage.IntentClassifier` | 客户原话（纯文本） | `VIDEO_EDIT` / `NOT_VIDEO_EDIT` / `UNCLEAR` 分类响应（含模型身份、原话 hash） |
-| 素材准备 | `material_stage.MaterialPreparation` | 原视频、参考图 | 素材登记（字节 hash、真实 PTS、FrameID、尺寸）、抽帧证据 |
+| 素材准备 | `material_stage.MaterialPreparation` | 原视频、参考图 | 原件 / 工作素材绑定、已校验 metadata（含源真实 PTS 索引）、完整参考图帧登记 |
 | 编辑理解 | `understanding_stage.EditUnderstandingService` | 原话 + 素材 + 证据 + 客户回答 | 已校验的编辑合同（EditContract）或待答问题或失败 |
 | Prompt 编译 | `prompt_stage.PromptCompilationStage` | 编辑合同 | 中文编辑简述 + 中文 Wan3 Prompt + Plan，由编排器保存绑定 |
 | 生成 | `generation_stage.GenerationService` | 冻结 Plan + 生成配置 + 授权 | Wan 提交、等待、下载 |
@@ -45,6 +45,10 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
   [--source "<原视频>" --product "<参考图>"] \
   [--until intent|understanding|prompt] [--request-ref "<标识>"]
 
+# 三组真实业务测试：只生成 Prompt，不调用 Wan3
+"<PY>" "<PIPELINE>" prompt-tests --project "<PROJECT>" --cases "<外部测试清单JSON>" \
+  [--run-id "<本次唯一标识>"]
+
 # 恢复分析作业：复用已完成产物，可推进到更高阶段
 "<PY>" "<PIPELINE>" resume --project "<PROJECT>" --request-ref "<同一标识>" \
   [--until intent|understanding|prompt] [--choice "<单个选项id>"] \
@@ -71,6 +75,7 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
 ```
 
 - `analyze` 的 `--until` 默认 `prompt`。`--until intent` 只需原话，不需素材；`--until understanding` 需要素材但不编译 Prompt；`--until prompt` 编译 Prompt 但不生成。
+- `prompt-tests` 并行运行外部清单中的鞋盒、香水、锅三组，调用现有分析与同作业 choice 恢复，始终停在 Prompt。共享模板见 [prompt-tests.example.json](config/prompt-tests.example.json)，使用 `prompt-tests/2`，每组提供初始 `target` 和独立的 `confirmed_requirements`（该例已有确认摘要）；测试角色依据实际问题/选项与确认约束自主语义选择，不固定编号，不反复问真人。测试作答标注 `TEST_RESPONDER`，不作为真人新确认或生成授权；只有选项原文传给理解，测试 reason 不能替模糊选项选择分支或收窄许可，明确包含被禁止动作或扩大静态阶段许可的选项不匹配；技术 retry 沿原作业且不增额度。相对素材路径以清单父目录为基准，脚本不猜文件名或私人路径。默认新 UUID，每例完成即保存独立 case JSON，整组结束再保存总报告，均 create-only，中断保留已完成单例；完整编辑简述、Prompt、模型调用、测试作答和恢复阶段、失败及零 Wan 操作记录写入 `<PROJECT>/.video-edit/prompt-tests/<run-id>/report.json`。生产新业务歧义仍需客户确认，测试通过不等于成片验收。
 - `resume` 对分析作业：不带 `--until` 时沿用上次停点，不自动推进；指定更高 `--until` 时复用已有产物继续。`--choice` 回答待答问题。
 - `generate` 是显式生成授权指令，复用分析作业已发布的 Plan/Prompt，不调用模型、不重新编译。分析作业保持 `PLAN_ONLY` 不可变；`generate` 创建关联的 `GENERATE` 作业。
 - `run` 不带 `--plan-only` 是生成模式（GENERATE），一次执行至交付；带 `--plan-only` 同样在 Prompt 阶段停止，但沿用 `run` 的作业标识规则。需要分阶段推进时使用 `analyze` 与 `resume --until`。
@@ -89,7 +94,11 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
 
 ## 素材绑定
 
-素材在首次准备阶段绑定（`analysis-materials.json`，create-only），绑定后不可变。后续 `resume` 不需要重复传素材路径；如果传了，必须与已绑定路径一致。意图阶段不需要素材；之后补齐素材时在首次准备阶段绑定，而非重建或重复分类。
+原始素材在首次准备阶段绑定（`analysis-materials.json`，create-only），绑定后不可变。新任务先保存 `source_input` / `reference_input` 原件，再自动制作并登记 `source` / `reference` 工作素材；`input_provenance` 记录原件哈希、转换方式和视频时间来源。已兼容素材不转码，H.264 容器优先只换封装；透明图自动白底展平。主流 MP4、MOV/M4V、MKV、WebM、AVI 和 JPEG、PNG、WebP、BMP、TIFF、静态 GIF、HEIC/HEIF 按本机既有解码能力处理，仅接受自包含的实际媒体容器；损坏、动图多帧、HDR、无法保留时序的 VFR、多主视频流或超出实际资源域时明确停止，不静默裁剪或安装依赖。正常格式适配不需要用户作工程选择。
+
+工作素材仍限于实际 MP4/H.264 与不透明 JPEG/PNG；源工作视频必须满足 source 域 1–15 秒、16–60fps 及既有尺寸、旋转、SAR 与色彩要求。normalizer 严格校验后输出 metadata，prepare 直接复用，不再次 probe。prepare 保留源真实 PTS 索引，只先登记完整参考图帧，不每秒预抽源帧；源 PNG 由后续理解或 inspect 按需登记，不等于不看原视频。
+
+后续 `resume` 不需重复传素材；传入时仍须与原始绑定一致。`ConfirmedPlan` 核验原件来源后冻结实际工作路径与哈希，生成复用工作素材而非重新转换原件。
 
 ## 待答与继续
 
@@ -126,15 +135,16 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
 ## 规划链路
 
 1. 意图识别：纯文本，DeepSeek-Flash，thinking disabled。
-2. 本地准备：登记原视频与参考图字节哈希、真实 PTS/FrameID、尺寸，抽取源帧。
-3. 编辑理解：Qwen4-Max 一次同时看完整原话、源帧面板和参考图，thinking disabled，输出中文语义合同。
-4. 必要时补证一次（本地补帧或局部放大，原证据保留）或问客户；客户回答后在同一证据上做一次受约束理解。
-5. 程序从合同确定性渲染编辑简述并编译中文 Prompt，冻结 Plan。正常共 2 次模型调用（意图 + 编辑理解）。
+2. 本地准备：保存原件，登记兼容工作素材的哈希与已校验 metadata，保留源完整真实 PTS 索引，只先登记完整参考图帧，不预抽源 PNG。
+3. 编辑理解：全量解码统计 RGB 分组；≤6 个 distinct RGB 组可用代表帧，其余按数值视觉变化段选择代表帧及变化峰，简单源通常 7 张、复杂源最多 16 张源帧，加完整参考图组成一张 PNG。Qwen4-Max 同时看完整原话、源帧、参考图和实际已确认答案，关闭推理，输出中文编辑合同或具体澄清问题。没有额外源观察、独立审核或内部纠错模型节点；规划身份为 `grounded-edit-contract/37`。数值分段不是硬镜头锁，也不等于逐帧语义穷举。
+4. 泛称替换未确定外观/构型或操作许可时，先问具体互斥业务问题；客户可按可见特征选择编辑范围，不认证隐藏物理身份。已选范围不重复问，非目标保持，许可不扩散到未改变的静态持握阶段。仅执行所选范围所必需的缺失像素触发一次补证；原证据保留，补证后最多 17 张源帧，另加参考图。客户回答后在同一证据上按冻结答案前缀做受约束理解。
+5. READY 后严格校验合同、帧引用、最后已应用答案 ID 和输入绑定，再保存理解结果。结构校验不等于语义保证；测试与成片验收另行核对，不自动再调用审核模型。旧未完成规划不能混用新指令身份，已有冻结计划不重写。
+6. 程序从合同确定性渲染编辑简述并编译中文 Prompt：`source_state` 仅供核对，`target_state` 写替换后的状态与动作，`allowed_changes` 限定保护例外；不把旧外观与旧操作故事写回生成目标。新 Plan 使用 `video-edit/2.2`，旧 `video-edit/2.1` 只读冻结兼容，不重编。无补问或补证时通常共 2 次模型调用（意图 + 编辑理解），不构成逐帧效果保证。
 
 ## 停下来问客户
 
-- 目标或范围有多个合理解释：`EDIT_CHOICE`（`reason_code=TARGET_AMBIGUOUS`）。question 用模型原文，选项是程序编号的 `option_1..option_k`（2–4 个互斥业务选项，用可见特征和位置描述）加「取消」。只能单选，不支持组合或全选。
-- 编辑理解自报目标唯一，但枚举出的同类实体 ≥2、原话未唯一指明且本轮没有客户回答时，程序不接受该结论，自动生成同类实体问题。冻结、编号与回答规则同上，构造详见 runtime.md。
+- 目标或范围有多个合理解释：`EDIT_CHOICE`（`reason_code=TARGET_AMBIGUOUS`）。question 用模型原文，选项是程序编号的 `option_1..option_k`（2–4 个互斥业务选项，用可见特征和位置描述）加「取消」。只能选择一个选项 ID；可选择明确列出的组合选项，不支持多个 ID 或隐式全选。
+- 编辑理解自报 READY，但当前候选尚未核对执行冻结答案、枚举出的同类实体 ≥2、原话未唯一指明时，程序不接受该结论，自动生成同类实体问题。恢复时先重放该决策，再用同一证据和截至当前问题的冻结答案前缀受约束理解；只有当前 `applied` 核对通过，才不重复问同一选择，不因答案非空跳过原问题。冻结、编号与回答规则同上，构造详见 runtime.md。
 - 技术失败：`PLANNING_FAILED`，只有「重新分析」和「取消」，同一作业最多 3 轮。
 - 返回 question、options（id/label/description）、image_path（模型看过的证据图）、request_ref、task_id、original_prompt、prompt_log。问题冻结在任务 `v2/pending-choice-<n>.json`，回答冻结在 `v2/user-choice-<n>.json`，都绑定 checkpoint 哈希。
 - 每个规划轮次最多 2 个 `EDIT_CHOICE` 问题（含程序生成的），第 3 次仍不明确以 `TARGET_UNRESOLVED` 停止；重新分析后提问计数随轮次重来。

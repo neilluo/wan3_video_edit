@@ -10,8 +10,8 @@ flowchart TB
     intent_question["暂停：请用户确认是否编辑视频<br/>原标识 resume --choice edit / cancel"]
     intent_stop{"停在 intent？"}
     intent_done(["返回 INTENT_ACCEPTED<br/>仅完成意图阶段；无需素材"])
-    materials["② 本地素材准备<br/>登记原视频 / 参考图、绑定 hash、准备源帧"]
-    understanding["③ 看清编辑对象与要求<br/>Qwen4-Max：原话 + 源帧 + 参考图"]
+    materials["② 本地素材准备<br/>绑定原件与兼容工作素材；复用 metadata<br/>先登记参考帧；源帧后续按需登记"]
+    understanding["③ 看清编辑对象与要求<br/>原话 + 源帧 + 参考图 + 已确认答案<br/>一次理解，必要时澄清或补证"]
     semantics{"目标与证据是否明确？"}
     question["暂停：展示证据图、问题和互斥选项<br/>必须由用户单选，不代选"]
     answer{"用户选择"}
@@ -26,7 +26,7 @@ flowchart TB
     prompt_done(["返回 PLANNED + 中文 Prompt<br/>analyze / run --plan-only 到此停止"])
     explicit["用户显式 generate --analysis-id<br/>核验分析作业的原 Plan / Prompt"]
     preflight["⑤ 现有授权与请求冻结<br/>消费同一有效配置与凭据环境<br/>无预算门禁；READY 不构成生成授权"]
-    submit["上传原视频与参考图<br/>持久化提交意图；至多一次生成 POST"]
+    submit["上传已冻结的工作视频与参考图素材<br/>持久化提交意图；至多一次生成 POST"]
     submission_result{"提交结果是否可确认？"}
     unknown["SUBMISSION_UNKNOWN / RECONCILE<br/>保留原标识与提交意图；对账、不重发"]
     wait["用已确认的 provider_task_id<br/>等待异步任务、下载生成视频"]

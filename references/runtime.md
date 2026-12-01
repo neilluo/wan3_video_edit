@@ -34,6 +34,10 @@
   [--source "<SOURCE>" --product "<REFERENCE>"] \
   [--until intent|understanding|prompt] [--request-ref "<REF>"]
 
+# 三组 Prompt-only 业务测试；清单与输出不进入发布目录
+"<PY>" "<PIPELINE>" prompt-tests --project "<PROJECT>" --cases "<外部清单JSON>" \
+  [--run-id "<本次唯一标识>"]
+
 # 恢复分析作业
 "<PY>" "<PIPELINE>" resume --project "<PROJECT>" --request-ref "<REF>" \
   [--until intent|understanding|prompt] [--choice "<单个选项id>"] \
@@ -65,6 +69,7 @@
 
 - `classify-intent`：只做纯文本意图判断，不读视频与参考图、不生成视频；`UNCLEAR` 返回待确认问题（退出码 3）。
 - `analyze`：`--project`、`--target` 必填。`--until` 默认 `prompt`。`--until intent` 不需素材；`--until understanding` 需要 `--source` 和 `--product`；`--until prompt` 编译 Prompt 但不生成。不需 Wan 密钥/配置。
+- `prompt-tests`：外部清单须为不超过 2 MiB 的普通 JSON 文件，拒绝 FIFO、设备和符号链接；使用 `prompt-tests/2`，恰好三组唯一 `id` 为 shoebox/perfume/pot，每组 source/product/target/confirmed_requirements 由调用方提供，确认摘要不超过4000字，相对素材路径以清单父目录解析。初始原话与确认摘要分开，摘要只给测试角色；三组并行调用 `run_analysis`，遇待选时由 `TEST_RESPONDER` 依据该例确认约束语义选择实际选项，沿同一作业与输入传入 choice 恢复，不硬编码编号、不问真人，不修改已冻结请求。技术失败自主选择现有 retry，原轮次/问题/补证额度不增；选中选项原文才进入生产理解，测试 reason 不传入，不能在 reason 中替选项选择分支或收窄许可；选项明确包含被禁止的动作或扩张到受保护静态阶段时不是匹配项，没有匹配答案或无进展如实失败。报告记录测试答案来源、原问题/选项、选项ID、依据、模型调用和恢复阶段，不冒充真人新答或生成授权。引擎守卫仍只允许离线 doctor、PLAN_ONLY prepare 与本地分析命令，禁止配置/凭据预检、Wan 上传、冻结、提交与等待。模板为 `config/prompt-tests.example.json`，不是素材默认值；每例完成即在私有工作根 `.video-edit/prompt-tests/<run-id>/<case-id>.json` 保存结果，整组结束再保存 report.json，均 create-only；中断保留已完成单例，旧版本记录不迁移覆写。真实生产新业务歧义仍由客户确认，Prompt通过不等于成片验收。
 - `resume`：沿用作业冻结的模式与输入。对分析作业，不带 `--until` 时沿用上次停点；指定更高 `--until` 时复用已有产物继续。处于待答状态时，不带 `--choice` 只重新展示当前问题，不调模型；`--choice` 只接受一个选项 id。生成作业则按原生成标识恢复对账、等待和交付，不能提供分析停点或编辑选择参数。
 - `generate`：显式生成授权。`--project`、`--analysis-id` 必填。复用分析作业已发布的 Plan/Prompt，不调用模型、不重新编译。`--config` 只在生成点使用，`--policy` 是显式授权文件。
 - `run`：`--project`、`--target` 必填；生成需要 `--source`、`--product`。不带 `--plan-only` 是 GENERATE 模式；带 `--plan-only` 同样停在 Prompt，但沿用 `run` 的作业标识。分阶段推进使用 `analyze` 和 `resume --until`。
@@ -132,7 +137,11 @@
 
 ## 输入与帧
 
-素材按字节哈希登记。FrameID 是素材 SHA256 与真实 PTS 的组合，时间为 `(pts - origin_pts) * time_base`；静态参考图没有视频时间。原视频与参考图都用离线探测登记，不自动归一化原片。原生 RGB 等价组只证明像素相等，不代表逐帧穷举。
+素材按字节哈希登记。FrameID 是素材 SHA256 与真实 PTS 的组合，时间为 `(pts - origin_pts) * time_base`；静态参考图没有视频时间。prepare 先保存 `source_input` / `reference_input` 原件，再自动制作并登记 `source` / `reference` 工作素材；不覆写或静默裁剪原片。原始绑定与工作素材哈希分别保留在 analysis-materials 和 input_provenance 中；Plan/FrameID 使用实际工作素材与其解码 PTS，来源记录保留原始时间基准。
+
+normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用，不再次 probe。内部域仍为实际 MP4/H.264 视频与不透明 JPEG/PNG 图片；源工作视频按 source 域的 1–15 秒、16–60fps 及既有大小、尺寸、旋转、SAR 与色彩要求校验。输入格式适配不取消这些内部约束。
+
+源视频完整真实 PTS 索引保留在 metadata。prepare 不再每秒预抽源帧，只先登记完整参考图帧，不再写旧 `pending_frame_batches` / `initial_batch_limit`。源 PNG 由后续编辑理解或 inspect 按需抽取并登记；这不等于不看原视频，理解阶段仍全量解码统计 RGB 分组，再选择源帧供模型阅读。RGB 相等只证明对应解码像素相等，不证明所有语义、动作或真实镜头已被理解。
 
 `--target` 保留调用者传入的完整文本与空白，不自动读取整段聊天，不改写原话。
 
@@ -148,20 +157,22 @@
 **全流程作业（`run`）：**
 1. 新作业：`doctor --mode offline` → `prepare --mode <mode>` → 绑定 `plan.context.json`。规划阶段不跑 doctor(generate)、不跑 config-check、不读生成配置快照。
 2. 已有待答问题：重新展示或保持取消，不调模型。
-3. 编辑理解一次调用同时看原话、源帧面板与参考图。首轮 `max_frames=8`（含参考图）；选帧沿用 RGB 等价组逻辑（≤6 组用代表帧），否则均匀抽样。
-4. `NEEDS_EVIDENCE`：整个作业最多补证一次。补证证据 = 上次全部源帧 + 新请求帧（时间点映射到最近的已登记 PTS，可带原生区域）+ 参考图，原证据不被替换。请求与已附画面相同、额度已用、或补证后仍看不清，一律 `EVIDENCE_INSUFFICIENT` 硬停并写 STOPPED 日志，details 带 `evidence_reason`（对应 `NO_PROGRESS`、`FOLLOWUP_USED`、`STILL_UNCLEAR`）与 `missing_evidence`。
-5. `NEEDS_USER_CHOICE`：冻结问题并返回退出码 3。客户回答后在同一证据上做一次受约束理解（payload 加 `user_answers`，缓存键含答案哈希）；READY 的 `applied_option_id` 必须等于最后一个回答的 id，否则 `USER_CHOICE_NOT_APPLIED`。每个规划轮次最多 2 个问题（含程序生成的），第 3 次仍不明确抛 `TARGET_UNRESOLVED`。
-6. 技术失败：转 `PLANNING_FAILED` 提问，只有「重新分析」和「取消」，同一作业最多 3 轮；重新分析用 `-r<n>` 后缀的缓存键重开对话，提问计数随轮次重来，补证额度不重置。
-7. `READY`：先做同类实体自检——本轮还没有客户回答、`matching_items` ≥2 且 `target_specified_by_request` 为 false 时，不接受该 READY，转为程序生成的 `EDIT_CHOICE` 问题（构造见「问题与回答」）。通过后校验合同与帧引用，组装 Plan（revision 1，timeline 取源视频 time_base/origin_pts，reference 为参考图资产哈希），编辑简述与 Prompt 由合同确定性渲染，写规划产物并 `plan-check` 冻结，checkpoint 置 `PLANNED`。
-8. `PLAN_ONLY` 到此返回；`GENERATE` 继续生成与交付。
+3. 编辑理解保留全量解码 RGB 分组；≤6 个 distinct RGB 组可用代表帧，其余按数值变化段选择简单源通常7张、复杂源最多16张源帧，另加完整参考图。Qwen4-Max 一次读取原话、源帧、参考图与实际答案，关闭推理，输出三状态编辑理解结果；没有额外观察、审核或内部纠错节点。数值采样不证明穷举全部镜头或动作。
+4. `NEEDS_EVIDENCE`：全作业最多补证一次，保留上次全部源帧，加一个真实时间点或原生裁剪及参考图，最多17张源帧。没有增量、额度已用或补证后仍看不清，以 `EVIDENCE_INSUFFICIENT` 停止，记录 `NO_PROGRESS`、`FOLLOWUP_USED` 或 `STILL_UNCLEAR` 及缺失事实，不扩大额度。
+5. `NEEDS_USER_CHOICE`：冻结具体业务问题和2–4个互斥选项，返回退出码3。每个选项明确一个结果，操作变化不扩散到未改变的静态持握阶段；非READY的 applied_option_id 为null。回答后在同一证据上读取截至当前问题的答案前缀，READY的应用ID须匹配最后实际答案。每轮最多两个业务问题，仍不明确以 `TARGET_UNRESOLVED` 停止。
+6. 技术失败转 `PLANNING_FAILED` 的重新分析/取消，同作业最多三轮；首调用保留前轮已确认答案与其证据，同轮重放仍按答案前缀，提问计数随轮次重来，补证额度不重置。
+7. READY有多个候选且原话未指定、当前答案未被应用时，程序转为原实体选择问题，不因答案非空跳过；通过合同、实际帧引用、答案应用与冻结绑定校验后直接保存理解结果，再确定性编译新 `video-edit/2.2` Plan与Prompt，不增加模型审核。结构合法不等于语义通过，测试和成片验收另行核对。
+8. `PLAN_ONLY` 到Prompt返回；`GENERATE` 继续原生成与交付流程。
+
+无补问或补证时通常两次生产模型调用（意图 + 编辑理解），Prompt编译不调用模型。证据版本 `v2-evidence/2`，规划身份 `grounded-edit-contract/37`。旧未完成规划不能混用新身份，原计划、问题与答案不迁移或覆写。
 
 `plan.json` 已存在且已绑定时直接校验后返回，不重复调模型；已进入生成承诺的作业只恢复冻结计划。每次模型调用（含缓存重放）都把 `{key, model, input_tokens, output_tokens, wall_ms, cached}` 记入结果的 `planning_calls`。
 
 ## 问题与回答
 
 - 问题冻结在任务 `v2/pending-choice-<n>.json`：kind `EDIT_CHOICE`、reason_code `TARGET_AMBIGUOUS`、question（模型原文或程序固定文字）、程序编号的 `option_1..option_k` 加「取消」、模型看过的证据图路径与哈希、planning_attempt、request_ref、task_id。
-- 程序生成的同类实体问题：question 固定为「原话可能指画面中的多个物体，系统不能替你决定。请选择要修改的对象。」；每个实体一项，label 取实体描述，description 为「只修改这一个，其余保持不变」；实体为 2–3 个时追加一项，label「以上全部一起修改」，description「同时修改上面列出的全部对象」。冻结、编号、回答与每轮 2 问上限与模型自己提的问题完全相同；客户回答后的受约束理解照常进行，有回答时不再触发此规则。
-- 回答冻结在 `v2/user-choice-<n>.json`（版本 `video-edit-user-choice/2`，含问题文件哈希），绑定 checkpoint。只能单选，不支持组合与全选。
+- 程序生成的同类实体问题：question 固定为「原话可能指画面中的多个物体，系统不能替你决定。请选择要修改的对象。」；每个实体一项，label 取实体描述，description 为「只修改这一个，其余保持不变」；实体为 2–3 个时追加一项，label「以上全部一起修改」，description「同时修改上面列出的全部对象」。冻结、编号、回答与每轮 2 问上限与模型自己提的问题完全相同；已有答案先重放原问题，再在同一证据上携带截至当前问题的冻结答案前缀做受约束理解。只有当前 `applied` 已核对执行答案（READY 的 `applied_option_id` 与当前最后回答一致）才不重复补问同一选择，不能仅因 `user_answers` 非空就免问。
+- 回答冻结在 `v2/user-choice-<n>.json`（版本 `video-edit-user-choice/2`，含问题文件哈希），绑定 checkpoint。只能选择一个选项 ID；允许选择明确列出的组合选项（包括已列出的「以上全部一起修改」），仍不支持多个 ID 或隐式全选。
 - 相同回答幂等；不同回答 `CHOICE_CONFLICT`；不在选项内 `CHOICE_INVALID`；没有待答问题 `CHOICE_NOT_PENDING`。三者都硬停且不写文件。
 - 重放必须得到与已冻结问题完全相同的内容，否则 `CHECKPOINT_MISMATCH`。写问题失败是硬停，不会改问另一个问题；进程中断留下的未绑定问题文件只能由内容完全相同的重放补绑。
 - 意图问题与回答单独冻结在作业目录 `intent-question.json` / `intent-answer.json`，选项为 `edit` / `cancel`。
@@ -178,13 +189,13 @@
 | `edit-intent.json` | 意图分类结果，绑定原文、模型与指令哈希 |
 | `confirmed-plan.json` | 已确认 Plan 快照（generate 时由 `confirmed_plan.load_confirmed_analysis` 核验生成） |
 | `generate-association.json` | 生成关联记录（create-only），绑定分析 ID、Plan/Prompt hash、配置/策略指纹 |
-| `v2/planning-context.json` | 编辑理解身份：版本 `grounded-edit-contract/21`、role、model、model_verification、max_output_tokens、instruction_hash |
+| `v2/planning-context.json` | 编辑理解身份：版本 `grounded-edit-contract/37`、role、model、model_verification、max_output_tokens、instruction_hash、evidence_sampling |
 | `v2/<key>.json` | 单次理解调用的响应与证据，重放核对角色、payload 哈希、证据哈希、模型身份、附图未变 |
 | `v2/planning-followup.json` | create-only 的补证额度占用记录，重新分析不重置 |
 | `v2/pending-choice-<n>.json` / `v2/user-choice-<n>.json` | 问题与回答 |
 | `v2/plan-r1.json` / `v2/edit-plan-binding-r1.json` | 规划结果与绑定（Plan 哈希、证据图哈希、身份哈希、回答、是否补证、模型身份） |
 | 任务 `plan.context.json` | create-only，含 `mode` 与原话，是低层命令的模式权威 |
-| 任务 `plan.json` / `plans/vN.json` | 冻结计划，Plan `video-edit/2.1` |
+| 任务 `plan.json` / `plans/vN.json` | 新计划为 `video-edit/2.2`；旧 `video-edit/2.1` 只读冻结校验，不重编 |
 | 任务 `config.snapshot.json` | create-only 生成配置快照，只在生成点由 `config-check --task` 写入并绑定 |
 | 任务 `request.json` / `request-binding.json` | 冻结的 Wan 请求与输入绑定 |
 | 任务 `generation-intent.json` / `submission.json` | 永久提交意图与供应商回执 |

@@ -51,8 +51,8 @@
 
 ## 本地检查
 
-继承开发阶段禁止自动化测试的约定；不添加测试目录、测试脚本或 CI 流水线。
-允许通过锁定解释器做源码编译、导入、CLI help 与已授权的非收费诊断，必须区分这些结果与业务效果。
+不添加通用单元、集成、回归测试目录或 CI 流水线。用户明确要求的三组 Prompt-only 真实业务测试集为例外，由正式 CLI 调用已有 analyze 流程；素材来自参数或外部清单，不随 Skill 发布私人路径或客户素材，不检查生成配置/凭据、不上传到 Wan、不提交 Wan3。
+允许通过锁定解释器做源码编译、导入、CLI help 与非收费诊断；分支完成后必须实跑三组 Prompt-only 集合，测试角色依据该例已有确认自主选择实际选项、沿同一作业恢复到 Prompt并记录测试作答来源，不反复问真人；生产新歧义仍需客户确认。交付报告新问题与旧逻辑取舍，规则见 [开发流程](../docs/AGENTS.md#分支结束的-prompt-only-测试集)。不能把 Prompt 通过当作成片验收。
 
 ```bash
 (cd "$V2/scripts" && "$PY" -B -c 'from pathlib import Path; import importlib; files = sorted(Path("video_object_edit").rglob("*.py")); [(compile(p.read_text(), str(p), "exec"), importlib.import_module(".".join(p.with_suffix("").parts[:-1] if p.name == "__init__.py" else p.with_suffix("").parts))) for p in files]; print("SOURCE_COMPILE_IMPORT_OK", len(files))')

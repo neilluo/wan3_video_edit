@@ -230,6 +230,16 @@ def _audio_info(path, stream):
             'duration': max(0, end - start)}
 
 
+def _stream_geometry(stream):
+    sar = _fraction(stream.get('sample_aspect_ratio'), '1')
+    rotation = float(stream.get('tags', {}).get('rotate', 0))
+    for side in stream.get('side_data_list', []):
+        rotation = float(side.get('rotation', rotation))
+        if 'Mastering display' in side.get('side_data_type', '') or 'Content light' in side.get('side_data_type', ''):
+            _fail('HDR_UNSUPPORTED', 'HDR side data not supported')
+    return sar, rotation
+
+
 def probe(path, *, kind='video', mode='offline'):
     path = _local(path)
     if mode not in {'offline', 'generate', 'source'} or kind not in {'video', 'image'}:
@@ -271,12 +281,7 @@ def probe(path, *, kind='video', mode='offline'):
         _fail('RESOURCE_LIMIT', 'video must have even supported dimensions')
     if path.suffix.lower() != '.mp4' or stream.get('codec_name') != 'h264' or 'mp4' not in data.get('format', {}).get('format_name', ''):
         _fail('MEDIA_UNSUPPORTED', 'input must be actual MP4/H.264')
-    sar = _fraction(stream.get('sample_aspect_ratio'), '1')
-    rotation = float(stream.get('tags', {}).get('rotate', 0))
-    for side in stream.get('side_data_list', []):
-        rotation = float(side.get('rotation', rotation))
-        if 'Mastering display' in side.get('side_data_type', '') or 'Content light' in side.get('side_data_type', ''):
-            _fail('HDR_UNSUPPORTED', 'HDR side data not supported')
+    sar, rotation = _stream_geometry(stream)
     if sar != 1 or rotation != 0:
         _fail('NORMALIZATION_REQUIRED', 'SAR/rotation requires separately consented new asset', exit_code=3)
     if stream.get('field_order') not in (None, 'unknown', 'progressive'):
@@ -296,6 +301,292 @@ def probe(path, *, kind='video', mode='offline'):
                   'sar': [sar.numerator, sar.denominator], 'rotation': rotation,
                   'audio': _audio_info(path, audio) if audio else None})
     return basic
+
+
+def _input_probe(path, kind):
+    """Content-based inspection of an unnormalized user input; never a Wan gate."""
+    path = _local(path)
+    limit = (20 if kind == 'image' else 100) * 1024 * 1024
+    size = path.stat().st_size
+    if not 0 < size <= limit:
+        _fail('RESOURCE_LIMIT', 'input exceeds supported byte limit')
+    with open(path, 'rb') as handle:
+        signature = handle.read(64)
+    heif = signature[4:8] == b'ftyp' and any(
+        brand in signature[8:] for brand in (b'heic', b'heix', b'heif', b'mif1', b'msf1'))
+    if kind == 'video':
+        if not (signature[4:8] in {b'ftyp', b'moov', b'mdat', b'wide', b'free'}
+                or signature.startswith(b'\x1a\x45\xdf\xa3')
+                or signature[:4] == b'RIFF' and signature[8:12] == b'AVI '):
+            _fail('MEDIA_UNSUPPORTED', 'video input must use a supported self-contained container')
+    elif not (signature.startswith((b'\xff\xd8\xff', b'\x89PNG\r\n\x1a\n', b'BM',
+                                   b'II*\x00', b'MM\x00*', b'II+\x00', b'MM\x00+', b'GIF87a', b'GIF89a'))
+              or signature[:4] == b'RIFF' and signature[8:12] == b'WEBP' or heif):
+        _fail('IMAGE_UNSUPPORTED', 'image input must use a supported self-contained container')
+    data = _ffprobe(path, '-show_streams', '-show_format')
+    streams = data.get('streams', [])
+    videos = [s for s in streams if s.get('codec_type') == 'video']
+    if len(videos) != 1 or videos[0].get('disposition', {}).get('attached_pic'):
+        _fail('MEDIA_UNSUPPORTED', 'exactly one real video/image stream required')
+    stream = videos[0]
+    codec = stream.get('codec_name')
+    width, height = int(stream.get('width', 0)), int(stream.get('height', 0))
+    info = {'path': str(path), 'size_bytes': size, 'codec_name': codec,
+            'format_name': data.get('format', {}).get('format_name', ''),
+            'width': width, 'height': height, 'streams': streams}
+    formats = set(info['format_name'].split(','))
+    if kind == 'image':
+        if (not formats.intersection({'image2', 'jpeg_pipe', 'png_pipe', 'webp_pipe', 'bmp_pipe',
+                                     'tiff_pipe', 'gif', 'apng', 'heif'}) and not heif
+                or any(stream.get('codec_type') == 'audio' for stream in streams)):
+            _fail('IMAGE_UNSUPPORTED', 'input must be a self-contained still image')
+        if codec not in {'mjpeg', 'png', 'webp', 'bmp', 'tiff', 'hevc', 'gif', 'apng'}:
+            _fail('IMAGE_UNSUPPORTED', 'image codec is outside the supported input domain')
+        if codec == 'hevc' and not ('heif' in info['format_name']
+                                    or path.suffix.lower() in {'.heic', '.heif'}):
+            _fail('IMAGE_UNSUPPORTED', 'HEVC still requires an actual HEIF/HEIC input')
+        av = _dependency('av')
+        try:
+            with av.open(str(path), options={'protocol_whitelist': 'file,pipe'}) as container:
+                decoded = 0
+                for frame in container.decode(container.streams.video[0]):
+                    decoded += 1
+                    if decoded > 1:
+                        break
+        except (OSError, ValueError):
+            _fail('MEDIA_DECODE_FAILED', 'image cannot be fully decoded locally', exit_code=4)
+        if decoded != 1:
+            _fail('ANIMATED_IMAGE_UNSUPPORTED', 'multi-frame image input requires an explicit still choice')
+        if stream.get('pix_fmt', '').startswith(('rgba', 'bgra', 'argb', 'abgr', 'ya', 'gbrap')):
+            info['has_alpha'] = True
+        if codec == 'png':
+            with open(path, 'rb') as handle:
+                header = handle.read(33)
+            if len(header) >= 26 and header[12:16] == b'IHDR' and header[25] in (4, 6):
+                info['has_alpha'] = True
+        orientation = 0
+        for side in stream.get('side_data_list', []):
+            if 'Display Matrix' in side.get('side_data_type', ''):
+                orientation = float(side.get('rotation', 0))
+        if orientation:
+            info['orientation'] = orientation
+        if not (240 <= width <= 8000 and 240 <= height <= 8000) or max(width / height, height / width) > 8:
+            _fail('RESOURCE_LIMIT', 'unsupported dimensions or aspect ratio')
+        return info
+    if not formats.intersection({'mov', 'mp4', 'matroska', 'webm', 'avi'}):
+        _fail('MEDIA_UNSUPPORTED', 'video input must use a supported self-contained container')
+    if codec not in {'h264', 'hevc', 'vp8', 'vp9', 'av1', 'mpeg4', 'mpeg2video', 'mjpeg'}:
+        _fail('CODEC_UNSUPPORTED', 'video codec cannot be reliably normalized with local decoders')
+    if not (240 <= width <= 4096 and 240 <= height <= 4096) or max(width / height, height / width) > 8:
+        _fail('RESOURCE_LIMIT', 'unsupported dimensions or aspect ratio')
+    sar, rotation = _stream_geometry(stream)
+    color = _color(stream)
+    _reject_hdr(color)
+    if stream.get('field_order') not in (None, 'unknown', 'progressive'):
+        _fail('INTERLACE_UNSUPPORTED', 'interlaced stream not supported')
+    index, tb, step = _pts_index(path)
+    fps = 1 / (step * tb)
+    duration = float(len(index) * step * tb)
+    if not 16 <= fps <= 60 or not 1 <= duration <= 30:
+        _fail('RESOURCE_LIMIT', 'unsupported duration or presentation fps')
+    audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
+    info.update({'sar': [sar.numerator, sar.denominator], 'rotation': rotation, 'color': color,
+                 'time_base': [tb.numerator, tb.denominator], 'origin_pts': index[0]['pts'],
+                 'frame_count': len(index), 'fps': float(fps), 'duration': duration,
+                 'pts_index': index,
+                 'audio_codec': audio.get('codec_name') if audio else None})
+    return info
+
+
+def _stage_output(task, name):
+    directory = _inside(task, 'normalize', exists=False)
+    directory.mkdir(exist_ok=True, mode=0o700)
+    destination = _inside(task, f'normalize/{name}', exists=False)
+    if destination.exists():
+        _fail('ALREADY_EXISTS', 'normalization output already exists; never overwrite')
+    fd, temporary = tempfile.mkstemp(prefix='.norm-', suffix=destination.suffix, dir=directory)
+    os.close(fd)
+    return destination, Path(temporary)
+
+
+def _publish_output(destination, temporary):
+    try:
+        os.chmod(temporary, 0o600)
+        os.link(temporary, destination)
+    except OSError:
+        _fail('MEDIA_EXECUTION_FAILED', 'cannot publish normalized working file', exit_code=4)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def normalize_video(input_path, task):
+    """Normalize into a task-local MP4 without modifying the registered input."""
+    info = _input_probe(input_path, 'video')
+    path = Path(info['path'])
+    copy_stream = info['codec_name'] == 'h264'
+    needs_geometry = info['sar'] != [1, 1] or info['rotation'] != 0
+    mp4_native = (path.suffix.lower() == '.mp4' and 'mp4' in info['format_name']
+                  and info['width'] % 2 == 0 and info['height'] % 2 == 0)
+    if copy_stream and mp4_native and not needs_geometry:
+        working = probe(path, kind='video', mode='source')
+        return {'method': 'identity', 'working_path': str(path), 'input': info,
+                'metadata': working, 'time_source': 'original_decoded_pts'}
+    destination, temporary = _stage_output(task, 'source.mp4')
+    args = [_tool('ffmpeg'), '-nostdin', '-v', 'error', '-y', '-noautorotate',
+            '-protocol_whitelist', 'file,pipe', '-i', str(path)]
+    filters = []
+    if needs_geometry:
+        if info['rotation'] in (90, -270):
+            filters.append('transpose=1')
+        elif info['rotation'] in (180, -180):
+            filters.append('transpose=1,transpose=1')
+        elif info['rotation'] in (270, -90):
+            filters.append('transpose=2')
+        elif info['rotation'] != 0:
+            _fail('NORMALIZATION_UNSUPPORTED', 'only right-angle display rotation can be normalized')
+        if info['sar'] != [1, 1]:
+            sar = Fraction(*info['sar'])
+            filters.append('scale=trunc(iw*sar/2)*2:ih,setsar=1' if sar >= 1
+                           else 'scale=iw:trunc(ih/sar/2)*2,setsar=1')
+    if info['width'] % 2 or info['height'] % 2:
+        filters.append('pad=ceil(iw/2)*2:ceil(ih/2)*2')
+    if copy_stream and not filters:
+        args += ['-copyts', '-map', '0:v:0', '-map', '0:a?', '-c', 'copy',
+                 '-video_track_timescale', str(info['time_base'][1])]
+        method = 'remux_copy'
+    else:
+        color_known = all(info['color'].get(k) not in UNKNOWN for k in ('primaries', 'transfer', 'space'))
+        untagged = all(info['color'].get(k) in UNKNOWN for k in ('primaries', 'transfer', 'space'))
+        if not color_known and not untagged:
+            _fail('COLOR_CONFIRMATION_REQUIRED', 'partially tagged color requires BT.709 limited confirmation', exit_code=3)
+        chain = list(filters)
+        if untagged:
+            # Untagged SDR is assumed BT.709; recorded as an assumption, not user consent.
+            chain.append('scale=in_color_matrix=bt709:out_color_matrix=bt709')
+        if chain:
+            args += ['-vf', ','.join(chain)]
+        args += ['-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'medium',
+                 '-crf', '0', '-pix_fmt', 'yuv420p']
+        audio = next((s for s in info['streams'] if s.get('codec_type') == 'audio'), None)
+        if audio is not None:
+            if audio.get('codec_name') in {'aac', 'mp3'}:
+                args += ['-c:a', 'copy']
+            else:
+                args += ['-c:a', 'aac', '-b:a', '192k']
+        if untagged:
+            args += ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+                     '-color_range', 'tv']
+        method = 'transcode_h264' + ('_geometry' if filters else '') + ('_assume_bt709' if untagged else '')
+    args += ['-movflags', '+faststart', '-f', 'mp4', str(temporary)]
+    try:
+        run_media(args, timeout=540)
+        working = probe(temporary, kind='video', mode='source')
+        if copy_stream and not filters:
+            original_times = [Fraction(frame['pts']) * Fraction(*info['time_base'])
+                              for frame in info['pts_index']]
+            working_times = [Fraction(frame['pts']) * Fraction(*working['time_base'])
+                             for frame in working['pts_index']]
+            if original_times != working_times:
+                _fail('NORMALIZATION_MISMATCH', 'stream copy changed the decoded presentation timeline')
+        if abs(working['duration'] - info['duration']) > 1.0 / info['fps']:
+            _fail('NORMALIZATION_MISMATCH', 'normalized duration drifted from the original timeline')
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    _publish_output(destination, temporary)
+    working['format']['filename'] = str(destination)
+    return {'method': method, 'working_path': str(destination), 'input': info,
+            'metadata': working,
+            'time_source': ('original_decoded_pts' if copy_stream and not filters
+                            else 'reencoded_cfr_from_original_duration')}
+
+
+def normalize_image(input_path, task):
+    """Flatten alpha onto white into an opaque working PNG; JPEG/PNG pass through unchanged."""
+    from video_object_edit.contracts import VideoEditError
+    info = _input_probe(input_path, 'image')
+    path = Path(info['path'])
+    if (path.suffix.lower() in {'.jpg', '.jpeg'} and info['codec_name'] == 'mjpeg') or (
+            path.suffix.lower() == '.png' and info['codec_name'] == 'png' and not info.get('has_alpha')):
+        if 'orientation' not in info:
+            try:
+                metadata = probe(path, kind='image')
+            except VideoEditError as exc:
+                if exc.code != 'IMAGE_UNSUPPORTED':
+                    raise
+            else:
+                return {'method': 'identity', 'working_path': str(path), 'input': info,
+                        'metadata': metadata}
+    if info['codec_name'] == 'hevc':
+        # OpenCV builds without HEIF support return None; ffmpeg is the local decoder of record.
+        cv2 = _dependency('cv2')
+        destination, temporary = _stage_output(task, 'reference.png')
+        try:
+            run_media([_tool('ffmpeg'), '-nostdin', '-v', 'error',
+                       '-protocol_whitelist', 'file,pipe', '-i', str(path),
+                       '-frames:v', '1', '-f', 'image2', '-c:v', 'png', '-y', str(temporary)], timeout=120)
+            image = cv2.imread(str(temporary), cv2.IMREAD_UNCHANGED)
+            if image is None:
+                _fail('MEDIA_DECODE_FAILED', 'HEIF/HEIC decode failed', exit_code=4)
+            if image.shape[:2] not in {(info['height'], info['width']), (info['width'], info['height'])}:
+                _fail('NORMALIZATION_MISMATCH', 'decoded HEIF dimensions differ from probe')
+            metadata = probe(temporary, kind='image')
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        _publish_output(destination, temporary)
+        metadata['format']['filename'] = str(destination)
+        return {'method': 'heif_decode_png', 'working_path': str(destination), 'input': info,
+                'metadata': metadata}
+    cv2 = _dependency('cv2')
+    image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if image is None:
+        av = _dependency('av')
+        with av.open(str(path), options={'protocol_whitelist': 'file,pipe'}) as container:
+            image = next(container.decode(container.streams.video[0])).to_ndarray(format='bgra')
+    if image.shape[:2] != (info['height'], info['width']):
+        _fail('MEDIA_DECODE_FAILED', 'image decode failed', exit_code=4)
+    orientation = info.get('orientation', 0)
+    if orientation in (90, -270):
+        image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+    elif orientation in (180, -180):
+        image = cv2.rotate(image, cv2.ROTATE_180)
+    elif orientation in (270, -90):
+        image = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    elif orientation:
+        _fail('NORMALIZATION_UNSUPPORTED', 'only right-angle image orientation can be normalized')
+    flattened = False
+    if image.ndim == 3 and image.shape[2] == 4:
+        alpha_max = float(2 ** (image.dtype.itemsize * 8) - 1)
+        if (image[:, :, 3] != alpha_max).any():
+            alpha = image[:, :, 3:4].astype('float64') / alpha_max
+            rgb = image[:, :, :3].astype('float64') / alpha_max
+            image = ((rgb * alpha + (1.0 - alpha)) * 255).round().astype('uint8')
+            flattened = True
+        else:
+            image = image[:, :, :3]
+    if image.ndim == 2:
+        image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    if image.dtype.itemsize != 1:
+        image = (image.astype('float64') / (2 ** (image.dtype.itemsize * 8) - 1) * 255).round().astype('uint8')
+    destination, temporary = _stage_output(task, 'reference.png')
+    ok, encoded = cv2.imencode('.png', image)
+    if not ok:
+        temporary.unlink(missing_ok=True)
+        _fail('MEDIA_ENCODE_FAILED', 'PNG encode failed', exit_code=4)
+    temporary.write_bytes(encoded.tobytes())
+    try:
+        metadata = probe(temporary, kind='image')
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    _publish_output(destination, temporary)
+    metadata['format']['filename'] = str(destination)
+    method = 'flatten_alpha_white_png' if flattened else 'decode_opaque_png'
+    if orientation:
+        method += '_orientation'
+    return {'method': method, 'working_path': str(destination), 'input': info,
+            'metadata': metadata}
 
 
 def iter_frames(task, asset_id):

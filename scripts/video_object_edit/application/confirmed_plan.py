@@ -160,6 +160,44 @@ class ConfirmedPlan:
             verify_file(Path(self.materials[name]), self.materials[hash_key], size)
 
 
+def _working_materials(task: Path, manifest: dict, materials: dict) -> dict:
+    """Resolve converted inputs without replacing their original analysis binding."""
+    if not isinstance(materials, dict) or set(materials) != {'source', 'product', 'source_hash', 'product_hash'}:
+        _fail()
+    assets = manifest.get('assets')
+    if not isinstance(assets, dict):
+        _fail()
+    working = dict(materials)
+    for name, role, hash_key in (('source', 'source', 'source_hash'),
+                                  ('product', 'reference', 'product_hash')):
+        asset = assets.get(role)
+        if not isinstance(asset, dict) or not isinstance(asset.get('metadata'), dict):
+            _fail()
+        provenance = asset['metadata'].get('input_provenance')
+        if provenance is None:
+            if asset.get('sha256') != materials[hash_key]:
+                _fail()
+            continue
+        if (not isinstance(provenance, dict)
+                or provenance.get('input_sha256') != materials[hash_key]
+                or provenance.get('input_asset_id') != role + '_input'):
+            _fail()
+        original = assets.get(provenance['input_asset_id'])
+        if (not isinstance(original, dict) or original.get('id') != role + '_input'
+                or original.get('sha256') != materials[hash_key]
+                or original.get('kind') != asset.get('kind')
+                or original.get('metadata', {}).get('origin') != 'user_input'
+                or provenance.get('input_path') != original.get('path')
+                or asset.get('id') != role or asset['metadata'].get('role') != role):
+            _fail()
+        relative_path(original['path'])
+        verify_file(state.resolve(str(task), original['path']), original['sha256'])
+        working[name] = str(state.resolve(str(task), asset['path']))
+        working[hash_key] = asset['sha256']
+        verify_file(Path(working[name]), working[hash_key], asset['metadata'].get('size_bytes'))
+    return working
+
+
 def load_confirmed_analysis(project: Path, analysis_id: str) -> ConfirmedPlan:
     """Read all confirmed source facts under the analysis lock, including legacy PLAN_ONLY runs."""
     job = PipelineJob(project, analysis_id)
@@ -226,6 +264,7 @@ def load_confirmed_analysis(project: Path, analysis_id: str) -> ConfirmedPlan:
                          'product_hash': saved['input_hashes']['product']}
         else:
             _fail('GENERATION_INPUT_REQUIRED')
+        materials = _working_materials(task, manifest, materials)
         identity = bound(task / 'v2' / 'planning-context.json', 'v2/planning-context.json')
         confirmed = ConfirmedPlan.from_dict({
             'schema_version': _VERSION, 'project': str(job.project), 'analysis_id': job.request_ref,

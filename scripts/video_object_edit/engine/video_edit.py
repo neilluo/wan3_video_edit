@@ -7,12 +7,10 @@ from __future__ import annotations
 
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
-from fractions import Fraction
 import hashlib
 import importlib.util
 import io
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -189,11 +187,9 @@ def _doctor(args):
 def _prepare(args):
     project = _absolute(args.project, exists=True, directory=True)
     origin = 'generated'
-    paths = {'source': _absolute(args.source, exists=True),
-             'reference': _absolute(args.product, exists=True)}
+    inputs = {'source': _absolute(args.source, exists=True),
+              'reference': _absolute(args.product, exists=True)}
     media, state = _module('video_object_edit.media.media'), _module('video_object_edit.storage.state')
-    metadata = {key: media.probe(str(path), kind='image' if key == 'reference' else 'video',
-                mode='offline') for key, path in paths.items()}
     task_id = str(uuid.uuid4())
     root = _absolute(project / '.video-edit' / 'tasks')
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -207,27 +203,28 @@ def _prepare(args):
             'technical_status': None, 'technical_status_reason': 'NOT_CHECKED',
             'visual_status': 'NOT_REVIEWED', 'acceptance': 'PENDING', 'provider_status': None},
             create_only=True)
-        for role, path in paths.items():
-            record = state.register_asset(str(task), str(path), kind='image' if role == 'reference' else 'video',
-                                          metadata={**metadata[role], 'asset_id': role, 'role': role})
-            current = _read(task, 'manifest.json')
-            current['assets'].pop(record['id'], None)
-            record['id'] = role
-            current['assets'][role] = record
-            _write(task, 'manifest.json', current)
-    pending = []
-    video_roles = [role for role in paths if role != 'reference']
-    batch_size = (32 - int('reference' in paths)) // len(video_roles)
-    for role in video_roles:
-        meta = metadata[role]
-        index = [frame['pts'] if isinstance(frame, dict) else frame for frame in meta['pts_index']]
-        tb = Fraction(*meta['time_base'])
-        requested = [min(index, key=lambda p: abs((p - meta['origin_pts']) * tb - second))
-                     for second in range(math.ceil(meta['duration']))]
-        requested = list(dict.fromkeys(requested))
-        media.frames(str(task), role, pts=requested[:batch_size])
-        if requested[batch_size:]:
-            pending.append({'asset_id': role, 'pts': requested[batch_size:]})
+    paths = {}
+    for role, original in inputs.items():
+        kind = 'image' if role == 'reference' else 'video'
+        input_id = role + '_input'
+        original_record = state.register_asset(str(task), str(original), kind=kind,
+                                               metadata={'asset_id': input_id, 'origin': 'user_input'})
+        normalizer = media.normalize_image if kind == 'image' else media.normalize_video
+        normalized = normalizer(str(task / original_record['path']), str(task))
+        working = Path(normalized['working_path'])
+        meta = normalized['metadata']
+        provenance = {'input_asset_id': input_id, 'input_sha256': original_record['sha256'],
+                      'input_path': original_record['path'], 'conversion': normalized['method'],
+                      'input_probe': normalized['input']}
+        if kind == 'video':
+            provenance['time_source'] = normalized['time_source']
+            provenance['original_time_base'] = normalized['input']['time_base']
+            provenance['original_origin_pts'] = normalized['input']['origin_pts']
+            provenance['working_time_authority'] = 'decoded_working_pts_index'
+        state.register_asset(str(task), str(working), kind=kind,
+                             metadata={**meta, 'asset_id': role, 'role': role,
+                                       'input_provenance': provenance})
+        paths[role] = working
     import cv2
     image = cv2.imread(str(paths['reference']))
     scale = min(1, 720 / max(image.shape[:2]))
@@ -254,7 +251,6 @@ def _prepare(args):
         'target_reason': 'QODER_PLAN_REQUIRED',
         'reference': manifest['assets']['reference'], 'reference_reason': None,
         'assets': manifest['assets'], 'evidence_frame_ids': list(manifest['frames']),
-        'pending_frame_batches': pending, 'initial_batch_limit': 32,
         'unresolved': ['Qoder 必须阅读真实帧并编写 Plan；切镜/特效邻帧另经 inspect 追加；此文件是上下文，不是冻结 Plan。']}
     with state.locked(str(task)):
         _write(task, 'plan.context.json', context, create_only=True)

@@ -1,0 +1,26 @@
+{
+  "schema_version": "prompt-tests/2",
+  "cases": [
+    {
+      "id": "shoebox",
+      "source": "media/shoebox/video.mp4",
+      "product": "media/shoebox/reference.jpg",
+      "target": "请先确认原视频中要换的是哪个鞋盒，再把它的外观换为参考图。保持原形状、大小、厚度、位置和透视，其余物体、人物、镜头与原标注保持原样。只编译中文编辑 Prompt，不生成视频。",
+      "confirmed_requirements": "目标是直接承托白色运动鞋的牛皮纸色扁平纸盒，不是左上盒盖、收纳箱或书堆。所有可见面的颜色和印刷采用参考外观，保留原纸盒几何、位置、透视与鞋手遮挡，不改鞋子、手部动作、其他物体或原标注。"
+    },
+    {
+      "id": "perfume",
+      "source": "media/perfume/video.mp4",
+      "product": "media/perfume/reference.jpg",
+      "target": "把视频中的香水整瓶换成参考图中的瓶子，构型按参考图。原取用操作可能与新构型不兼容，请先确认操作怎样处理再编译 Prompt；人物、背景、其他物体与镜头保持原样，不生成视频。",
+      "confirmed_requirements": "全片同一目标瓶采用参考构型，不保留或添加旧挤液部件。允许去掉中段挤液动作与手心液体，改为手持展示，不新增拧盖倾倒、喷洒或其他操作。其余人物外观、非目标、源镜头和特效保持。"
+    },
+    {
+      "id": "pot",
+      "source": "media/pot/video.mp4",
+      "product": "media/pot/reference.jpg",
+      "target": "把视频中的锅换成参考图的双耳锅，替换范围与握持方式请先确认。其他物体、人物、背景、镜头、特效和操作节奏保持原样；只编译中文编辑 Prompt，不生成视频。",
+      "confirmed_requirements": "厨房与深色产品展示中同一不锈钢长柄目标锅的全部出现阶段一起替换，形状、比例、部件与连接方式采用参考双耳构型，不加原长柄。允许双手分别端左右环形耳完成提锅与倾倒；其他静态持握只适配接触点，原手数、支撑和时序保持，不新增其他操作。"
+    }
+  ]
+}

@@ -819,6 +819,11 @@ def main(argv=None):
     analyze.add_argument('--product')
     analyze.add_argument('--until', choices=tuple(_UNTIL_ORDER), default='prompt')
     analyze.add_argument('--request-ref')
+    prompt_tests = sub.add_parser('prompt-tests', allow_abbrev=False,
+                                  help='并行运行鞋盒、香水、锅三组 Prompt-only 业务测试，不调用 Wan3')
+    prompt_tests.add_argument('--project', required=True, help='技能发布目录之外的私有工作根（绝对路径）')
+    prompt_tests.add_argument('--cases', required=True, help='显式 JSON 清单；相对素材路径以清单父目录为准')
+    prompt_tests.add_argument('--run-id', help='本次唯一运行标识；省略时创建新 UUID')
     generate = sub.add_parser('generate', allow_abbrev=False)
     generate.add_argument('--project', required=True)
     generate.add_argument('--analysis-id', required=True)
@@ -866,6 +871,9 @@ def main(argv=None):
                     'source': args.source, 'product': args.product,
                     'until': args.until, 'request_ref': args.request_ref}
             result = run_analysis(data)
+        elif args.command == 'prompt-tests':
+            from video_object_edit.application.prompt_evaluation import run_prompt_tests
+            result = run_prompt_tests(args.project, args.cases, args.run_id)
         elif args.command == 'generate':
             data = {'project': args.project, 'analysis_id': args.analysis_id,
                     'config': args.config, 'policy': args.policy, 'request_ref': args.request_ref}

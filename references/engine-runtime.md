@@ -15,9 +15,9 @@
 | 命令 | 参数 | 作用 |
 |---|---|---|
 | doctor | --project --mode offline\|generate [--config 或 --validated-config 或 --config-snapshot] | offline 不读取生成配置/密钥；generate 检查同一快照的凭据存在性及本地依赖；config-snapshot 供已冻结任务恢复使用 |
-| prepare | --project --source --product --target --mode PLAN_ONLY\|GENERATE（必填，无默认值） | 登记源视频、参考图、元数据与真实帧，抽源帧与参考图帧；两类素材都用离线探测，不写生成配置快照，`plan.context.json` 写入同一 mode |
+| prepare | --project --source --product --target --mode PLAN_ONLY\|GENERATE（必填，无默认值） | 先保存原件，再登记工作素材并复用 normalizer 严格校验后输出的 metadata；保留源真实 PTS 索引，只先登记完整参考图帧，不预抽源 PNG、不写生成配置快照，`plan.context.json` 写入同一 mode |
 | config-check | [--project] [--config 或 --validated-config] [--task] | 仅校验配置来源、字段、端点/能力和凭据；流水线传已绑定 ValidatedConfig，任务锁内 create-only 写同一 `config.snapshot.json` 和 `generation-config.json`；合法时新的 ConfigReadiness 返回 `status=READY`、`reason_code=null`，不表示生成授权 |
-| schema | Plan | 导出 Plan schema（`video-edit/2.1`），合同类型含在定义中 |
+| schema | Plan | 导出新 Plan schema（`video-edit/2.2`），合同类型含在定义中；旧 2.1 仅只读冻结兼容 |
 | plan-check | --task --plan | 校验并冻结 Plan |
 | freeze-request | --task | 冻结 request.json 与 request-binding.json，不读凭据、不探测、不上传、不联网；幂等，已提交时拒绝 |
 | submit | --task | 校验冻结绑定、上传素材并至多提交一次生成 POST |
@@ -42,15 +42,17 @@ doctor 不允许覆盖已选择配置；改变非秘密参数须准备明确配�
 
 ## 素材与帧
 
-source 是受支持的实际 MP4/H.264，参考图是实际不透明 JPEG/PNG。登记用离线探测：16–60fps、时长 1–30 秒；路径、大小、尺寸、旋转、SAR 与色彩限制由 media.probe 检查，不自动归一化原片。生成阶段另有更严的输入时长限制（1 秒至 15 秒与能力目录上限的较小值），超限在冻结请求时报 `ASSET_INVALID`。
+prepare 接受自包含的主流视频与静态图片，先保存 `source_input` / `reference_input` 原件，再自动制作 `source` / `reference` 工作素材；原件不覆写。工作视频为实际 MP4/H.264，工作图片为不透明 JPEG/PNG，透明图白底展平、兼容 H.264 容器优先无损换封装。`input_provenance` 保留原件哈希、转换方式与视频时间来源。
 
-FrameID 是素材 SHA256 加真实 PTS，静态参考图没有视频时间。源素材字节与预览字节分别绑定，原生解码与预览缩放不是同一种证据。
+normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用，不再次 probe。源工作视频在准备阶段即按 source 域 16–60fps、1–15 秒及既有大小、尺寸、旋转、SAR、色彩要求检查，内部 MP4/H.264 与不透明 JPEG/PNG 域不取消；未知解码器、HDR、无法保留时序的 VFR、多主视频流、多帧图像停止，不自动安装依赖或默取首帧。生成阶段仍核对 1 秒至 15 秒与能力目录上限的较小值，超限报 `ASSET_INVALID`。
+
+FrameID 是工作素材 SHA256 加真实 PTS，静态参考图没有视频时间。源完整真实 PTS 索引仍在 metadata；prepare 只先登记完整参考图帧，不再每秒预抽源 PNG，也不写旧 `pending_frame_batches` / `initial_batch_limit`。源 PNG 由后续理解或 inspect 按需登记，理解仍全量解码统计 RGB 分组，不等于不看原视频。源素材字节与预览字节分别绑定，原生解码与预览缩放不是同一种证据。
 
 编辑理解只输出语义合同，不写最终 Prompt。程序从合同确定性渲染编辑简述与中文 Prompt，再对照实际附图帧冻结成 Plan；`plan-check` 校验结构与引用一致性，不证明物体身份正确。
 
 ## 冻结与提交
 
-`freeze-request` 用 `contracts.validate('Plan', plan)` 校验计划（不合法转 `PLAN_INVALID`），Prompt 逐字取 `plan['prompt']`，不另编译、不改写。参考图绑定与时长校验保持不变。
+`freeze-request` 用 `contracts.validate_frozen_plan(plan)` 只读核验已冻结 Plan（不合法转 `PLAN_INVALID`），Prompt 逐字取 `plan['prompt']`，不重跑理解、不另编译、不改写。旧 `video-edit/2.1` 通过旧冻结 schema 只读兼容，不走普通 `validate('Plan', ...)` 按现行 2.2 合同重新编译；原件 / 工作素材绑定、参考图绑定与时长校验保持不变。
 
 request-binding.json 绑定素材、Plan、配置与能力目录，键为 `assets`、`plan`、`config`、`capabilities_hash`、`request_hash`。配置快照保留 `capability_version` 与 `credential_ref`。逻辑请求使用本地资产引用，实际上传后的对象存储引用只在内存中替换。
 

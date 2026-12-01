@@ -28,8 +28,8 @@
 |---|---|---|
 | `scripts/video_pipeline.py` | 调用 application CLI 的正式脚本入口 | 不承载阶段或重导出内部 API |
 | `scripts/video_edit.py` | 调用 engine CLI 的正式脚本入口 | 不替代宿主业务入口授权 |
-| `scripts/video_object_edit/contracts.py` | 语义合同、Plan、错误、纯校验与 Prompt 渲染 | 不执行网络、存储或阶段编排 |
-| `application/` | CLI 装配、作业生命周期、固定顺序、来源快照 | 不自行理解物体或改写已确认 Prompt |
+| `scripts/video_object_edit/contracts.py` | 语义合同、Plan、错误、纯校验与 Prompt 渲染；源状态用于核对，目标状态和允许改动用于编译 | 不执行网络、存储或阶段编排 |
+| `application/` | CLI 装配、作业生命周期、固定顺序、来源快照，以及复用分析/同作业恢复的三组 Prompt-only 自主作答测试执行 | 不自行理解物体或改写已确认 Prompt |
 | `stages/` | 六个具体业务阶段 | 不发展通用可插拔 Stage 框架 |
 | `storage/` | 文件原语、作业与产物绑定、Plan 发布、冻结配置 / 修订读取、冻结问答 | 不推断语义正确或再次提交许可 |
 | `adapters/` | qodercli / 引擎子进程、Wan HTTP 与只读冻结核验 | 不替用户选择编辑对象 |
@@ -54,18 +54,26 @@
 | 阶段 | 模块 / 主要输出 | 外部副作用 |
 |---|---|---|
 | 意图 | `intent_stage.IntentClassifier`；意图分类 | qodercli 纯文本模型调用 |
-| 素材 | `material_stage.MaterialPreparation`；媒体 / 帧登记 | 本地探测、抽帧与绑定 |
-| 理解 | `understanding_stage.EditUnderstandingService`；EditContract 或待答 | qodercli 视觉调用，必要时补证 / 冻结问题 |
+| 素材 | `material_stage.MaterialPreparation`；原件 / 工作素材绑定、已校验 metadata 与参考图帧 | 本地原件留存、格式适配、完整参考图帧登记与来源绑定 |
+| 理解 | `understanding_stage.EditUnderstandingService`；EditContract 或待答 | 全量 RGB 统计、按需源帧登记、一次 qodercli 编辑理解，必要时补证 / 冻结问题 |
 | Prompt | `prompt_stage.PromptCompilationStage`；中文 Prompt 与 Plan | 编译本身是纯函数；发布与绑定由编排处理 |
 | 生成 | `generation_stage.GenerationService`；供应商任务 / 下载视频 | 现有授权、同快照冻结、至多一次提交、等待下载 |
 | 交付 | `delivery_stage.DeliveryService`；技术交付回执 | 音频封装与本地技术校验 |
+
+素材准备先保存 `source_input` / `reference_input` 原件，再制作 `source` / `reference` 工作素材。normalizer 严格校验后输出 metadata，prepare 直接复用，不再次 probe。内部域仍为 MP4/H.264 与不透明 JPEG/PNG；源工作视频满足 source 域 1–15 秒、16–60fps 与既有尺寸、旋转、SAR、色彩要求。源完整真实 PTS 索引保留在 metadata，prepare 只先登记完整参考图帧，不每秒预抽源 PNG，不写旧 `pending_frame_batches` / `initial_batch_limit`；后续理解或 inspect 按需登记源帧。
+
+理解仍全量解码统计 RGB 分组，不因源 PNG 按需登记而免看原视频。≤6 个 distinct RGB 组可用代表帧，其余按数值变化段选择简单源通常 7 张、复杂源最多 16 张源帧，加完整参考图；全作业一次补证后最多 17 张源帧。数值分段不是硬镜头锁，也不是语义穷举。证据版本为 `v2-evidence/2`，规划身份为 `grounded-edit-contract/37`。
+
+编辑理解由 Qwen4-Max 一次读取完整原话、实际答案及同张源帧/参考图，关闭推理，没有源观察或独立审核节点。模型回复与附图、请求及实际模型身份冻结绑定；像素解释不是许可来源，许可只来自原话和实际答案；未决的外观/构型、操作许可与可见实体范围先做真实业务澄清，不让客户认证物理身份；未选实体保持，已确定的目标部件不排除，已答范围不重复问。执行已选范围所必需的缺失像素仍补证或停止，不为无关身份考证阻断。补证保留原证据并追加真实视图，旧冻结不迁移。
+
+编辑理解只使用 READY、NEEDS_USER_CHOICE 和 NEEDS_EVIDENCE 三状态。真实歧义先冻结问题，按同作业答案前缀继续；READY 后校验合同、真实帧引用和最后应用答案，再直接保存，不追加审核或内部纠错。指令要求只按实际许可改变操作，未改变阶段保留手数、接触与支撑，但结构校验不证明自然语言语义；独立业务测试和成片验收另行核对。无补问或补证时通常两次生产模型调用，Prompt 编译仍为纯函数。
 
 ## 状态权威
 
 | 要判断的事实 | 权威来源 | 不能拿来替代的东西 |
 |---|---|---|
 | 客户完整请求、作业输入与模式 | `analysis-request.json` / `spec.json`，任务侧 `plan.context.json` | 可变 manifest、命令显示文本 |
-| 素材身份与已完成产物 | 原字节 hash、登记 manifest、checkpoint 的 artifacts 绑定 | 路径相同或文件存在 |
+| 素材身份与已完成产物 | 原件 / 工作素材各自的字节 hash、input_provenance、登记 manifest、checkpoint 的 artifacts 绑定 | 路径相同或文件存在 |
 | 用户选择了哪个对象 | 冻结问题及其 hash、对应冻结答案 | 模型重新猜测或当前轮的临时缓存 |
 | 生成必须复用哪份 Prompt | `confirmed-plan.json` 与原 Plan / Prompt / 素材 hash | 重新编译或回读可变分析目录 |
 | 本次生成实际使用哪些配置 | 已验证配置绑定、任务配置快照、冻结 request-binding | 项目当前配置、旧 readiness 显示字段 |
@@ -88,7 +96,7 @@ JobStore.state 是 checkpoint 的可变上下文，不是另一份权威记录�
 | Plan / 配置记录 | 可变性与真实消费者 |
 |---|---|
 | 任务 `v2/plan-r1.json` / `edit-plan-binding-r1.json` | 编译产物与理解来源绑定，create-only；controller 校验并绑定，不等同于供应商请求 |
-| 任务 `plan.json` / `plans/vN.json` | 当前发布索引与不可覆盖修订；存储发布维护索引，Wan 沿任务 state.plan_ref 读取修订；提交后不能换 Plan |
+| 任务 `plan.json` / `plans/vN.json` | 当前发布索引与不可覆盖修订；新 Plan 为 `video-edit/2.2`，旧 2.1 仅由冻结 schema 只读兼容，不重跑理解或编译；存储发布维护索引，Wan 沿任务 state.plan_ref 读取原修订与 Prompt；提交后不能换 Plan |
 | 作业 `confirmed-plan.json` | 生成侧独立来源快照；恢复读取它，不依赖原分析目录，不重新编译 Prompt |
 | 项目 `config.toml` / 作业 `generation-config.json` | 前者是新作业选路来源，后者冻结同一 ValidatedConfig；已提交恢复不改用项目当前配置 |
 | 任务 `config.snapshot.json` / `request-binding.json` | 任务有效配置与请求、素材、Plan、能力绑定；冻结和提交前各自复核，不合并安全时点 |

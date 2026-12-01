@@ -127,9 +127,11 @@ class DecisionSession:
         self.decisions = [*self.decisions[:-1], (pending, answer)]
         self.store.logger.emit('user_choice', sequence=sequence, kind=pending['kind'], choice=resolved)
 
-    def answers(self):
+    def answers(self, *, through_sequence=None):
         result = []
         for pending, answer in self.decisions:
+            if through_sequence is not None and pending['sequence'] > through_sequence:
+                break
             if pending['kind'] != 'EDIT_CHOICE' or answer is None:
                 continue
             option = next(item for item in pending['options'] if item['id'] == answer['choice'][0])
