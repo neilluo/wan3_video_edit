@@ -19,9 +19,11 @@
 
 ## 运行环境
 
-工作根默认在本包父目录 `.video-object-edit-v2-work`，解释器为工作根 `.video-edit/.venv/bin/python`。依赖只按本包 pyproject/uv.lock 建立，另需 PATH 中的 FFmpeg/FFprobe 与已登录的 qodercli。缺项停止，不自动安装、不借用其他项目环境、不复制或打印凭据、不改全局配置。
+[日常宿主入口](../SKILL.md#日常入口只到-prompt) 是 `scripts/prompt_preview.sh`。脚本从自身安装位置解析真实 Skill 根，按显式工作根（`--project` 在子命令前）或默认兄弟目录 `.video-object-edit-v2-work` 选择 `.video-edit/.venv/bin/python`。相对素材以调用目录为基准，仍由既有 CLI 校验实际输入。直接 Python CLI 的 `--project` 仍为必填。依赖只按本包 pyproject/uv.lock 建立，另需 PATH 中的 FFmpeg/FFprobe 与已登录的 qodercli；缺项停止，不自动安装、不借用其他项目环境、不打印凭据或改全局配置。
 
-所有路径用真实绝对路径，参数以数组传给子进程，不把原话或素材路径拼进 Shell 命令。stdout 是单个结构化 JSON。
+宿主预览只支持 `analyze` 和 `resume` 至 Prompt。未指定标识的新分析分配新 `request_ref`，恢复仅查指定分析作业；`NEEDS_USER_CHOICE` 和 `PLANNED` 都是正常回执（退出码 0），`STOPPED` 为失败。回执直接携带 `project`、`request_ref` 以及问答或 Prompt 所需字段，不带底层任务 UUID。下文直接 CLI 的退码、默认标识派生与生成能力不变。
+
+所有路径用真实绝对路径，参数以数组传给子进程，不把原话或素材路径拼进 Shell 命令。stdout 是单个结构化 JSON。分析返回的 `request_ref` 是 `resume --request-ref` 和未来明确授权的 `generate --analysis-id` 使用的分析标识；`task_id` 是底层媒体任务标识，不能替代分析标识。生成返回自己的 `request_ref`，提交后恢复使用这一生成标识。
 
 ## 命令
 
@@ -75,7 +77,14 @@
 - `run`：`--project`、`--target` 必填；生成需要 `--source`、`--product`。不带 `--plan-only` 是 GENERATE 模式；带 `--plan-only` 同样停在 Prompt，但沿用 `run` 的作业标识。分阶段推进使用 `analyze` 和 `resume --until`。
 - `status`：只读输出 checkpoint（phase、已绑定产物哈希），不推进作业。
 - `batch`：作业数组每项是一个 run 参数对象（`project, source, product, target, config, policy, request_ref, mode`），缺 `mode` 时按 GENERATE 处理；`--workers` 控作业并发，`--vision-workers` 控模型调用并发。
-- `timings`：汇总事件日志的阶段耗时与 token，区间取并集，`first_event` 不是纯 TTFT。
+- `timings`：汇总事件日志的阶段耗时与 token，区间取并集，`first_event` 不是纯 TTFT；按需诊断，不在正常调用后自动重复查询。
+
+### 性能取证口径
+
+- 宿主命令开始/结束与模型调用使用各自的实际记录；现有日志不覆盖首条流水线日志前的全部活动，也不计真人作答时间，不能用一个 Python 顶层计时推算这些区间。
+- `planning_calls` 的 `cached=true` 表示重放，保留的 `wall_ms` 是原调用耗时，不能累加为本次模型等待；本次调用对照结合实际模型事件及子进程记录。
+- 已回答恢复复用已绑定的意图、RGB 目录与登记帧；已有帧不会再次通过 `inspect` 登记，但同轮仍可能重新解码原视频并重建证据拼图。将这部分本地处理与模型等待分开记录，不称零成本，不为此新增缓存。
+- `engine_end.elapsed_seconds` 仅表示该命令区间；`wait` 可能同时含云轮询和下载，无法分离时标为组合耗时。总跨度不减去真人或云等待后冒称宿主浪费，收益只归因于同口径下减少的实际调用和宿主额外操作。
 
 退出码：0 完成（含只看 Prompt 的 `PLANNED`）；3 待客户选择；2 停止或失败。
 

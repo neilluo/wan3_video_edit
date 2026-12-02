@@ -5,82 +5,30 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
 
 # video-object-edit-v2
 
-看清客户要改哪个可见对象、怎么改、哪些不变，产出中文 Wan3 Prompt。语义不明确就停下来问客户，不替客户猜目标。
-本包提供编辑理解、Prompt 编译、新生成、等待下载、音频交付和已有提交恢复，不提供导入已有视频与像素修复。
+## 日常入口：只到 Prompt
 
-## 业务阶段
-
-整个流水线由六个具体阶段组成，按固定顺序串联，可在阶段边界暂停与恢复：
-
-| 阶段 | 实现模块 | 输入 | 输出 |
-|---|---|---|---|
-| 意图识别 | `intent_stage.IntentClassifier` | 客户原话（纯文本） | `VIDEO_EDIT` / `NOT_VIDEO_EDIT` / `UNCLEAR` 分类响应（含模型身份、原话 hash） |
-| 素材准备 | `material_stage.MaterialPreparation` | 原视频、参考图 | 原件 / 工作素材绑定、已校验 metadata（含源真实 PTS 索引）、完整参考图帧登记 |
-| 编辑理解 | `understanding_stage.EditUnderstandingService` | 原话 + 素材 + 证据 + 客户回答 | 已校验的编辑合同（EditContract）或待答问题或失败 |
-| Prompt 编译 | `prompt_stage.PromptCompilationStage` | 编辑合同 | 中文编辑简述 + 中文 Wan3 Prompt + Plan，由编排器保存绑定 |
-| 生成 | `generation_stage.GenerationService` | 冻结 Plan + 生成配置 + 授权 | Wan 提交、等待、下载 |
-| 交付 | `delivery_stage.DeliveryService` | 下载视频 + 源音轨 | 音频封装、技术校验、交付 |
-
-支撑组件：`job_store.JobStore`（不可变记录、hash 绑定、进度/缓存）、`decision_session.DecisionSession`（待答问题/答案/重放）、`engine_client.TaskEngine`（底层引擎调用）、`prompt_journal.PromptJournal`（提示词日志）。编排器 `pipeline_controller.PipelineController` 负责阶段顺序、停点和跨阶段产物交接；语义理解、Prompt 编译、生成与交付由各阶段模块承担。
-
-所有阶段实现位于 `scripts/video_object_edit/stages/` 下同名模块中；编排实现位于 `application/`，底层引擎位于 `engine/`。两个 `scripts/` 入口仅负责调用对应的 CLI 实现。
-
-## 路径
-
-- `<V2>`：本文件所在目录的真实绝对路径。
-- `<PROJECT>`：默认为 `<V2>` 父目录下的 `.video-object-edit-v2-work`。
-- `<PY>`：`<PROJECT>/.video-edit/.venv/bin/python`，本包锁定的 Python 3.12 环境。
-- `<PIPELINE>`：`<V2>/scripts/video_pipeline.py`。
-
-运行需要锁定依赖、FFmpeg/FFprobe 和可用且已登录的 qodercli；缺少任一项即停止，不自动安装、不复制凭据、不改全局配置。同目录 `video_edit.py` 是本地引擎，只用于诊断与登记；不要用它 plan-check/submit 走生成，那会绕过意图识别、客户选择和提示词日志。
-
-## 命令
+**原视频、参考图和完整原话已明确时，加载本 Skill 后的首个工具调用就是下面的脚本。** 直接使用宿主提供的附件路径；相对路径以命令的当前目录为准，若素材在用户指定的其他目录，传入绝对路径。不知道用户指的是哪个文件就一次问清；不列目录找候选、不读参考图、不查记忆或历史作业，也不查工作根、Key、配置或运行 `--help` 预检。参数须独立引用，不把原话拼成 Shell 代码：
 
 ```bash
-# 独立意图分类（不需要素材、不需要 Wan 配置/密钥）
-"<PY>" "<PIPELINE>" classify-intent --target "<完整原始请求>"
-
-# 累计分析：意图 → [素材 → 理解] → [Prompt]，默认到 prompt
-"<PY>" "<PIPELINE>" analyze --project "<PROJECT>" --target "<完整原话>" \
-  [--source "<原视频>" --product "<参考图>"] \
-  [--until intent|understanding|prompt] [--request-ref "<标识>"]
-
-# 三组真实业务测试：只生成 Prompt，不调用 Wan3
-"<PY>" "<PIPELINE>" prompt-tests --project "<PROJECT>" --cases "<外部测试清单JSON>" \
-  [--run-id "<本次唯一标识>"]
-
-# 恢复分析作业：复用已完成产物，可推进到更高阶段
-"<PY>" "<PIPELINE>" resume --project "<PROJECT>" --request-ref "<同一标识>" \
-  [--until intent|understanding|prompt] [--choice "<单个选项id>"] \
-  [--source "<原视频>" --product "<参考图>"]
-
-# 初始化正式生成配置；旧 repair 字段的移除须经用户批准
-"<PY>" "<PIPELINE>" configure --project "<PROJECT>" --from-config "<配置文件>" \
-  [--approve-legacy-repair]
-
-# 仅修正有可信配置失败证据的未冻结生成作业；不生成视频
-"<PY>" "<PIPELINE>" repair-config --project "<PROJECT>" --request-ref "<原生成标识>" \
-  --config "<有效配置文件>"
-
-# 显式生成：复用已查看/冻结的同一 Prompt，不重新理解、不重新编译
-"<PY>" "<PIPELINE>" generate --project "<PROJECT>" --analysis-id "<分析作业标识>" \
-  [--config "<配置文件>"] [--policy "<授权JSON>"] [--request-ref "<标识>"]
-
-# 全流程：一次执行至交付（生成模式）
-"<PY>" "<PIPELINE>" run --project "<PROJECT>" --source "<原视频>" --product "<参考图>" \
-  --target "<完整原话>" [--plan-only] [--config "<配置文件>"] [--policy "<授权JSON>"] [--request-ref "<标识>"]
-
-# 只读查看 checkpoint
-"<PY>" "<PIPELINE>" status --project "<PROJECT>" --request-ref "<同一标识>"
+sh "<已安装Skill目录>/scripts/prompt_preview.sh" [--project "<工作根>"] \
+  analyze --source "<原视频>" --product "<参考图>" --target "<完整原话>" \
+  [--request-ref "<本次新分析标识>"]
 ```
 
-- `analyze` 的 `--until` 默认 `prompt`。`--until intent` 只需原话，不需素材；`--until understanding` 需要素材但不编译 Prompt；`--until prompt` 编译 Prompt 但不生成。
-- `prompt-tests` 并行运行外部清单中的鞋盒、香水、锅三组，调用现有分析与同作业 choice 恢复，始终停在 Prompt。共享模板见 [prompt-tests.example.json](config/prompt-tests.example.json)，使用 `prompt-tests/2`，每组提供初始 `target` 和独立的 `confirmed_requirements`（该例已有确认摘要）；测试角色依据实际问题/选项与确认约束自主语义选择，不固定编号，不反复问真人。测试作答标注 `TEST_RESPONDER`，不作为真人新确认或生成授权；只有选项原文传给理解，测试 reason 不能替模糊选项选择分支或收窄许可，明确包含被禁止动作或扩大静态阶段许可的选项不匹配；技术 retry 沿原作业且不增额度。相对素材路径以清单父目录为基准，脚本不猜文件名或私人路径。默认新 UUID，每例完成即保存独立 case JSON，整组结束再保存总报告，均 create-only，中断保留已完成单例；完整编辑简述、Prompt、模型调用、测试作答和恢复阶段、失败及零 Wan 操作记录写入 `<PROJECT>/.video-edit/prompt-tests/<run-id>/report.json`。生产新业务歧义仍需客户确认，测试通过不等于成片验收。
-- `resume` 对分析作业：不带 `--until` 时沿用上次停点，不自动推进；指定更高 `--until` 时复用已有产物继续。`--choice` 回答待答问题。
-- `generate` 是显式生成授权指令，复用分析作业已发布的 Plan/Prompt，不调用模型、不重新编译。分析作业保持 `PLAN_ONLY` 不可变；`generate` 创建关联的 `GENERATE` 作业。
-- `run` 不带 `--plan-only` 是生成模式（GENERATE），一次执行至交付；带 `--plan-only` 同样在 Prompt 阶段停止，但沿用 `run` 的作业标识规则。需要分阶段推进时使用 `analyze` 与 `resume --until`。
-- 退出码：0 完成；3 等待客户选择（`NEEDS_USER_CHOICE`）；2 停止或失败。
-- `batch`、`timings` 见 [runtime.md](references/runtime.md)。
+未提供标识时由入口分配；无论哪种方式，后续只使用回执中的标识。从本次命令的单个 JSON 回执直接交接，不另读日志或查源码：
+
+- `NEEDS_USER_CHOICE`：展示 `image_path`（若有）、`question` 和原样选项；用户作答后只执行 `sh "<已安装Skill目录>/scripts/prompt_preview.sh" --project "<回执project>" resume --request-ref "<回执request_ref>" --choice "<用户选择的选项ID>"`。保留原标识，不自行代答。
+- `PLANNED`：直接交付 `edit_brief` 和 `prompt_draft` 原文并结束本轮。以后明确授权生成时，`generate --analysis-id` 只用这一回执的 `request_ref`。
+- `CANCELLED`：告知用户已取消，直接结束，不作为工具故障重试。
+- `REJECTED`、`STOPPED` 或调用失败：返回实际原因，不猜目录、不换身份重跑。只有明确恢复旧任务时才使用该原分析 `request_ref`。
+
+脚本解析安装软链接；工作根未提供时使用真实 Skill 根的兄弟目录 `.video-object-edit-v2-work`，只使用该工作根 `.video-edit/.venv/bin/python`。缺环境时停止，不自动安装或借用其他解释器。不检查 Wan 配置或密钥，不加载全局 Shell 文件，不上传、不生成。
+
+## 按需查阅
+
+仅在指定停点、诊断、运行固定三组测试、明确授权生成，或按原生成标识恢复已提交作业时，才查[直接 CLI 命令](references/runtime.md#命令)。流程与模块对应见[架构概览](docs/architecture/overview.md)；`video_edit.py` 仅用于底层诊断和登记。
+
+生成配置与登录环境恢复交给既有生成路径。`SUBMITTING` 不是提交成功，只有带 `provider_task_id` 的真实回执才称已提交；重复结束通知不触发新生成，未知提交只用原生成标识对账。
 
 ## 阶段边界与暂停
 
@@ -102,7 +50,7 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
 
 ## 待答与继续
 
-当编辑理解需要客户澄清时，返回 `NEEDS_USER_CHOICE`（退出码 3），包含问题原文、选项列表和证据图路径。此时：
+当编辑理解需要客户澄清时，返回 `NEEDS_USER_CHOICE`，包含问题原文、选项列表和证据图路径。预览脚本将待答作为正常回执（退出码 0），直接 CLI 保持退出码 3。此时：
 
 - 不带 `--choice` 的 `resume` 只重新展示问题，不调模型。
 - 带 `--choice <选项id>` 的 `resume` 提交回答，在同一证据上做一次受约束理解。

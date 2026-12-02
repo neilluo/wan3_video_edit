@@ -10,6 +10,7 @@ import re
 import tempfile
 import threading
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from video_object_edit.contracts import VideoEditError, non_secret, redact
 from video_object_edit.observability import prompt_log
@@ -266,7 +267,7 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
             logger.close()
 
 
-def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, choice=None):
+def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, choice=None, *, prompt_preview=False):
     """Execute an analysis job with cumulative stop points (intent/understanding/prompt)."""
     logger = None
     job = controller = None
@@ -288,6 +289,11 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
         job = PipelineJob(Path(data['project']), data['request_ref'])
         with job.lock():
             cp = job.load_state()
+            if prompt_preview and ((job.root / 'confirmed-plan.json').exists()
+                    or (job.root / 'generate-association.json').exists()
+                    or ((cp is not None or (job.root / 'spec.json').exists())
+                        and _read(job.root / 'analysis-request.json') is None)):
+                raise VideoEditError('MODE_MISMATCH', '此标识已关联其他作业，不能用作预览。')
             if cp:
                 for relative, digest in cp['artifacts'].items():
                     if state.hash_file(str(job.project / relative)) != digest:
@@ -450,8 +456,8 @@ def run_job(spec, vision_client=None, engine_client=None, choice=None) -> dict:
     return _run_job(spec, vision_client, engine_client, choice=choice)
 
 
-def run_analysis(spec, vision_client=None, engine_client=None, choice=None) -> dict:
-    return _run_analysis(spec, vision_client, engine_client, choice=choice)
+def run_analysis(spec, vision_client=None, engine_client=None, choice=None, *, prompt_preview=False) -> dict:
+    return _run_analysis(spec, vision_client, engine_client, choice=choice, prompt_preview=prompt_preview)
 
 
 def _run_generate(spec, vision_client=None, engine_client=None, semaphore=None):
@@ -799,8 +805,17 @@ def run_batch(specs, workers=2, vision_workers=2) -> list[dict]:
         return list(pool.map(lambda item: _run_job(item, semaphore=semaphore), jobs))
 
 
+def _prompt_preview_receipt(result, project):
+    keys = ('completed', 'request_ref', 'choice_kind', 'reason_code', 'error_code',
+            'message', 'question', 'options', 'image_path', 'edit_brief', 'prompt_draft')
+    receipt = {'project': project, 'phase': result.get('phase', 'STOPPED')}
+    receipt.update({key: result[key] for key in keys if key in result})
+    return receipt
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--prompt-preview', action='store_true', help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest='command', required=True)
     configure = sub.add_parser('configure', allow_abbrev=False)
     configure.add_argument('--project', required=True)
@@ -851,6 +866,19 @@ def main(argv=None):
     timings.add_argument('--log', required=True)
     args = parser.parse_args(argv)
     try:
+        if args.prompt_preview:
+            if args.command not in ('analyze', 'resume') or args.until not in (None, 'prompt'):
+                raise VideoEditError('MODE_MISMATCH', '预览入口只支持分析及其恢复，且只推进到 Prompt。')
+            args.until = 'prompt'
+            if args.command == 'analyze':
+                if not args.source or not args.product:
+                    raise VideoEditError('GENERATION_INPUT_REQUIRED', '请提供原视频和参考图路径。')
+                if args.request_ref is None:
+                    args.request_ref = f'edit-{uuid4().hex}'
+            for field in ('source', 'product'):
+                value = getattr(args, field)
+                if value and not os.path.isabs(value):
+                    setattr(args, field, os.path.join(os.getcwd(), value))
         if args.command == 'configure':
             from video_object_edit.engine.configuration import configure_project
             result = configure_project(Path(args.project), Path(args.from_config),
@@ -870,7 +898,7 @@ def main(argv=None):
             data = {'project': args.project, 'target': args.target,
                     'source': args.source, 'product': args.product,
                     'until': args.until, 'request_ref': args.request_ref}
-            result = run_analysis(data)
+            result = run_analysis(data, prompt_preview=args.prompt_preview)
         elif args.command == 'prompt-tests':
             from video_object_edit.application.prompt_evaluation import run_prompt_tests
             result = run_prompt_tests(args.project, args.cases, args.run_id)
@@ -879,7 +907,8 @@ def main(argv=None):
                     'config': args.config, 'policy': args.policy, 'request_ref': args.request_ref}
             result = run_generate(data)
         elif args.command == 'run':
-            data = {key: value for key, value in vars(args).items() if key not in ('command', 'plan_only')}
+            data = {key: value for key, value in vars(args).items()
+                    if key not in ('command', 'plan_only', 'prompt_preview')}
             data['mode'] = 'PLAN_ONLY' if args.plan_only else 'GENERATE'
             result = run_job(data)
         elif args.command == 'batch':
@@ -907,9 +936,13 @@ def main(argv=None):
                 cp = job.load_state()
                 if cp is None:
                     _fail('NOT_FOUND')
-                saved = _read(job.root / 'spec.json')
                 analysis_marker = _read(job.root / 'analysis-request.json')
-                generate_marker = _read(job.root / 'generate-association.json')
+                if args.prompt_preview:
+                    if analysis_marker is None:
+                        raise VideoEditError('MODE_MISMATCH', '预览入口只恢复分析作业；请使用分析回执的 request_ref。')
+                else:
+                    saved = _read(job.root / 'spec.json')
+                    generate_marker = _read(job.root / 'generate-association.json')
             if args.command == 'status':
                 result = cp
             else:
@@ -925,7 +958,7 @@ def main(argv=None):
                         if supplied is not None:
                             resume_data[name] = supplied
                     resume_data['until'] = until
-                    result = run_analysis(resume_data, choice=choice)
+                    result = run_analysis(resume_data, choice=choice, prompt_preview=args.prompt_preview)
                 elif generate_marker is not None:
                     if args.until is not None or args.source is not None or args.product is not None:
                         _fail('MODE_MISMATCH')
@@ -939,9 +972,11 @@ def main(argv=None):
                     if args.until is not None or args.source is not None or args.product is not None:
                         _fail('MODE_MISMATCH')
                     result = run_job(saved['spec'], choice=choice)
-        print(json.dumps(redact(result), ensure_ascii=False, allow_nan=False))
         successful = all(item.get('completed', False) for item in result) if isinstance(result, list) else result.get('completed', True)
-        if successful:
+        if args.prompt_preview:
+            result = _prompt_preview_receipt(result, args.project)
+        print(json.dumps(redact(result), ensure_ascii=False, allow_nan=False))
+        if successful or (args.prompt_preview and result['phase'] == 'NEEDS_USER_CHOICE'):
             return 0
         return 3 if isinstance(result, dict) and (result.get('phase') == 'NEEDS_USER_CHOICE'
                     or result.get('error_code') in _CONFIG_WAIT_CODES) else 2
@@ -952,6 +987,8 @@ def main(argv=None):
             result['message'] = error.message
             if isinstance(error.details, dict):
                 result.update(error.details)
+        if args.prompt_preview:
+            result = _prompt_preview_receipt(result, getattr(args, 'project', None))
         print(json.dumps(redact(result), ensure_ascii=False, allow_nan=False))
         return 2
 

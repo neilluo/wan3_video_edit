@@ -26,6 +26,7 @@
 
 | 位置 | 内容 | 不负责什么 |
 |---|---|---|
+| `scripts/prompt_preview.sh` | 日常宿主入口，解析安装位置和工作根，启动只分析的 CLI | 不读生成配置，不提交或恢复生成 |
 | `scripts/video_pipeline.py` | 调用 application CLI 的正式脚本入口 | 不承载阶段或重导出内部 API |
 | `scripts/video_edit.py` | 调用 engine CLI 的正式脚本入口 | 不替代宿主业务入口授权 |
 | `scripts/video_object_edit/contracts.py` | 语义合同、Plan、错误、纯校验与 Prompt 渲染；源状态用于核对，目标状态和允许改动用于编译 | 不执行网络、存储或阶段编排 |

@@ -1,6 +1,7 @@
 flowchart TB
     user["用户 / Qoder 宿主<br/>原话、原视频、参考图；展示问题与结果"]
     subgraph app["本地 Python 视频对象编辑技能（无 Web Server）"]
+        preview["宿主预览入口 · prompt_preview.sh<br/>解析真实路径与锁定解释器"]
         cli["CLI 入口 · video_pipeline.py<br/>classify-intent / analyze / resume / generate / run"]
         intent["① 意图识别<br/>IntentClassifier"]
         controller["PipelineController<br/>固定顺序编排、阶段停点、恢复、产物交接"]
@@ -29,7 +30,9 @@ flowchart TB
     cloud["DashScope / Wan 异步生成<br/>示例配置：wan3.0-video-prime"]
     disk[("本地 .video-edit<br/>pipelines / tasks / JSON 产物<br/>素材、证据、Prompt、日志、视频")]
 
-    user -->|命令与单选回答| cli
+    user -->|日常预览与单选回答| preview
+    preview -->|只分析：analyze / resume| cli
+    user -->|直接 CLI：诊断或已授权生成| cli
     cli -->|新分析入口 / 缓存核验| intent
     cli -->|analyze / run / resume| controller
     cli -->|generate：载入冻结结果| confirmed

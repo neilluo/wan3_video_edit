@@ -4,7 +4,7 @@
 
 ## 固定职责
 
-`video_pipeline.py`、`video_edit.py` 仅为两个命令入口；真正实现放在 `video_object_edit/`，入口不重导出内部 API。
+`video_pipeline.py`、`video_edit.py` 是两个 Python CLI 入口；真正实现放在 `video_object_edit/`，入口不重导出内部 API。`prompt_preview.sh` 只解析宿主路径并用锁定解释器启动分析/恢复，不实现业务阶段。
 
 | 位置 | 职责与现有模块 |
 |---|---|
