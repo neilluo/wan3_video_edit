@@ -52,7 +52,7 @@
 ## 本地检查
 
 不添加通用单元、集成、回归测试目录或 CI 流水线。用户明确要求的三组 Prompt-only 真实业务测试集为例外，由正式 CLI 调用已有 analyze 流程；素材来自参数或外部清单，不随 Skill 发布私人路径或客户素材，不检查生成配置/凭据、不上传到 Wan、不提交 Wan3。
-允许通过锁定解释器做源码编译、导入、CLI help 与非收费诊断；分支完成后必须实跑三组 Prompt-only 集合，测试角色依据该例已有确认自主选择实际选项、沿同一作业恢复到 Prompt并记录测试作答来源，不反复问真人；生产新歧义仍需客户确认。交付报告新问题与旧逻辑取舍，规则见 [开发流程](../docs/AGENTS.md#分支结束的-prompt-only-测试集)。不能把 Prompt 通过当作成片验收。
+允许通过锁定解释器做源码编译、导入、CLI help 与非收费诊断；分支完成后必须实跑三组 Prompt-only 集合。外部清单使用 `prompt-tests/3`，每例只接受 `id/source/product/target`，不含旧确认摘要或商品答案预设。Qwen4-Max 测试角色以 `source=TEST_RESPONDER`，仅依据当前原请求、证据、原问题与原选项推荐；唯一显式推荐优先，无标记时形成本轮唯一推荐，不按编号、商品类别、旧答案或隐藏期望选择。无法唯一推荐保留待答，不自动取消；实际推荐取消可走原取消流程。沿同一作业恢复，记录推荐来源；只有所选原选项进入理解，测试 reason 仅供报告。技术 retry/cancel 仅作原额度内的技术恢复，不反复问真人；生产新歧义仍需客户确认。交付报告新问题与旧逻辑取舍，完整协议见 [开发流程](../docs/AGENTS.md#分支结束的-prompt-only-测试集)。技术到 Prompt 不等于语义通过，Prompt 通过也不等于成片验收。
 
 ```bash
 (cd "$V2/scripts" && "$PY" -B -c 'from pathlib import Path; import importlib; files = sorted(Path("video_object_edit").rglob("*.py")); [(compile(p.read_text(), str(p), "exec"), importlib.import_module(".".join(p.with_suffix("").parts[:-1] if p.name == "__init__.py" else p.with_suffix("").parts))) for p in files]; print("SOURCE_COMPILE_IMPORT_OK", len(files))')
