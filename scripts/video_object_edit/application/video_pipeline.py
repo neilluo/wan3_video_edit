@@ -57,6 +57,43 @@ def _failure_result(error, code, job, controller):
             **(controller.planning_info if controller else {}), **prompts}
 
 
+def _job_logger(job):
+    from video_object_edit.observability.pipeline_log import PipelineLogger
+    trace_id = state.fingerprint({'project': str(job.project), 'request_ref': job.request_ref})[:32]
+    return PipelineLogger(job.root / 'logs', trace_id)
+
+
+def _job_controller(store, engine, vision_client, semaphore, *, choice=None):
+    task_engine = TaskEngine(store, engine)
+    journal = PromptJournal(store)
+    decisions = DecisionSession(store, journal, choice=choice)
+    return PipelineController(store, task_engine, journal, decisions, vision_client,
+                              semaphore or threading.BoundedSemaphore(1))
+
+
+def _finish_job(result, job, controller, logger):
+    result.update(request_ref=job.request_ref, task_id=controller.cp.get('task_id'),
+                  task_path=str(controller.task) if controller.task else None)
+    result.update(controller.planning_info)
+    result.update(controller.journal.fields())
+    logger.emit('job_end', completed=result['completed'], phase=result['phase'])
+    logger.close()
+    return result
+
+
+def _close_job_error(error, logger):
+    code = (error.code if isinstance(error, VideoEditError) else
+            'DEPENDENCY_UNAVAILABLE' if isinstance(error, ImportError) else
+            'LOG_IO_ERROR' if isinstance(error, OSError) else 'PIPELINE_ERROR')
+    if logger:
+        try:
+            logger.emit('job_error', error_code=code, error_type=type(error).__name__)
+            logger.close()
+        except (OSError, ValueError):
+            code = 'LOG_IO_ERROR'
+    return code
+
+
 def _unclear_result(response, original, *, resumable):
     return {'completed': False, 'phase': 'NEEDS_USER_CHOICE', 'choice_kind': 'INTENT_UNCLEAR',
             'reason_code': 'INTENT_UNCLEAR', 'intent': 'UNCLEAR', 'reason': response['value']['reason'],
@@ -236,9 +273,7 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
                 if validated is None:
                     _fail('CONFIG_PREFLIGHT_REQUIRED')
                 verify_config_source(validated)
-            from video_object_edit.observability.pipeline_log import PipelineLogger
-            trace_id = state.fingerprint({'project': str(job.project), 'request_ref': job.request_ref})[:32]
-            logger = PipelineLogger(job.root / 'logs', trace_id)
+            logger = _job_logger(job)
             if not _generation_committed(task, cp['phase'] if cp else 'CREATED'):
                 cached_intent = _read(job.root / 'edit-intent.json')
                 if cp and cached_intent is not None:
@@ -271,11 +306,8 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
             store = JobStore(spec, job, cp, logger)
             if (job.root / 'llm-config.json').exists():
                 store.bind(job.root / 'llm-config.json')
-            task_engine = TaskEngine(store, engine)
-            journal = PromptJournal(store)
-            decisions = DecisionSession(store, journal, choice=choice)
-            controller = PipelineController(store, task_engine, journal, decisions, vision_client,
-                                            semaphore or threading.BoundedSemaphore(1))
+            controller = _job_controller(store, engine, vision_client, semaphore, choice=choice)
+            decisions = controller.decisions
             if _read(job.root / 'spec.json') is None:
                 store.write_job('spec.json', {'spec': spec.to_dict(), 'input_hashes': {
                     name: state.hash_file(str(getattr(spec, name)))
@@ -291,23 +323,12 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
             logger.emit('job_start', request_ref=spec.request_ref, task_id=cp.get('task_id'))
             if result is None:
                 result = controller.run()
-            result.update(request_ref=job.request_ref, task_id=controller.cp.get('task_id'),
-                          task_path=str(controller.task) if controller.task else None)
-            result.update(controller.planning_info)
-            result.update(controller.journal.fields())
-            logger.emit('job_end', completed=result['completed'], phase=result['phase'])
-            logger.close()
+            result = _finish_job(result, job, controller, logger)
             logger = None
             return result
     except Exception as error:
-        code = error.code if isinstance(error, VideoEditError) else 'DEPENDENCY_UNAVAILABLE' if isinstance(error, ImportError) else 'LOG_IO_ERROR' if isinstance(error, OSError) else 'PIPELINE_ERROR'
-        if logger:
-            try:
-                logger.emit('job_error', error_code=code, error_type=type(error).__name__)
-                logger.close()
-            except (OSError, ValueError):
-                code = 'LOG_IO_ERROR'
-            logger = None
+        code = _close_job_error(error, logger)
+        logger = None
         return _failure_result(error, code, job, controller)
     finally:
         if logger:
@@ -348,9 +369,7 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
             _save_analysis_request(job, data)
             _save_analysis_progress(job, until)
             task = Path(cp['task_path']) if cp and cp.get('task_path') else None
-            from video_object_edit.observability.pipeline_log import PipelineLogger
-            trace_id = state.fingerprint({'project': str(job.project), 'request_ref': job.request_ref})[:32]
-            logger = PipelineLogger(job.root / 'logs', trace_id)
+            logger = _job_logger(job)
             if not _generation_committed(task, cp['phase'] if cp else 'CREATED'):
                 cached_intent = _read(job.root / 'edit-intent.json')
                 if cp and cached_intent is not None:
@@ -387,11 +406,8 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
                     name: state.hash_file(str(getattr(job_spec, name)))
                     for name in ('source', 'product', 'config', 'policy') if getattr(job_spec, name)}})
             engine = engine_client if engine_client is not None else EngineCLI(logger=logger)
-            task_engine = TaskEngine(store, engine)
-            journal = PromptJournal(store)
-            decisions = DecisionSession(store, journal, choice=choice)
-            controller = PipelineController(store, task_engine, journal, decisions, vision_client,
-                                            semaphore or threading.BoundedSemaphore(1))
+            controller = _job_controller(store, engine, vision_client, semaphore, choice=choice)
+            journal, decisions = controller.journal, controller.decisions
             if intent_response is not None and intent_response['value']['intent'] == 'UNCLEAR':
                 unclear_result = _handle_analysis_unclear(job, data, intent_response, choice, until,
                                                           store, journal, decisions, logger)
@@ -422,23 +438,12 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
             result = controller.analyze(until)
             if result is None:
                 result = _intent_accepted(intent_response, request_ref=job.request_ref)
-            result.update(request_ref=job.request_ref, task_id=controller.cp.get('task_id'),
-                          task_path=str(controller.task) if controller.task else None)
-            result.update(controller.planning_info)
-            result.update(controller.journal.fields())
-            logger.emit('job_end', completed=result['completed'], phase=result['phase'])
-            logger.close()
+            result = _finish_job(result, job, controller, logger)
             logger = None
             return result
     except Exception as error:
-        code = error.code if isinstance(error, VideoEditError) else 'DEPENDENCY_UNAVAILABLE' if isinstance(error, ImportError) else 'LOG_IO_ERROR' if isinstance(error, OSError) else 'PIPELINE_ERROR'
-        if logger:
-            try:
-                logger.emit('job_error', error_code=code, error_type=type(error).__name__)
-                logger.close()
-            except (OSError, ValueError):
-                code = 'LOG_IO_ERROR'
-            logger = None
+        code = _close_job_error(error, logger)
+        logger = None
         return _failure_result(error, code, job, controller)
     finally:
         if logger:
@@ -565,9 +570,7 @@ def _run_generate(spec, vision_client=None, engine_client=None, semaphore=None):
                     'config_fingerprint': validated.fingerprint,
                     'policy_fingerprint': _effective_policy_fingerprint(
                         job_spec.policy, job.project)}
-            from video_object_edit.observability.pipeline_log import PipelineLogger
-            trace_id = state.fingerprint({'project': str(job.project), 'request_ref': job.request_ref})[:32]
-            logger = PipelineLogger(job.root / 'logs', trace_id)
+            logger = _job_logger(job)
             new_job = cp is None
             cp = cp if cp is not None else {'phase': 'CREATED', 'artifacts': {}}
             store = JobStore(job_spec, job, cp, logger)
@@ -577,30 +580,15 @@ def _run_generate(spec, vision_client=None, engine_client=None, semaphore=None):
                 _save_generate_association(store, data, confirmed, saved, effective, validated)
             if isinstance(engine, EngineCLI):
                 engine.logger = logger
-            task_engine = TaskEngine(store, engine)
-            journal = PromptJournal(store)
-            decisions = DecisionSession(store, journal, choice=None)
-            controller = PipelineController(store, task_engine, journal, decisions, vision_client,
-                                            semaphore or threading.BoundedSemaphore(1))
+            controller = _job_controller(store, engine, vision_client, semaphore)
             logger.emit('job_start', request_ref=job_spec.request_ref, task_id=cp.get('task_id'))
             result = controller.generate_from_analysis(confirmed)
-            result.update(request_ref=job.request_ref, task_id=controller.cp.get('task_id'),
-                          task_path=str(controller.task) if controller.task else None)
-            result.update(controller.planning_info)
-            result.update(controller.journal.fields())
-            logger.emit('job_end', completed=result['completed'], phase=result['phase'])
-            logger.close()
+            result = _finish_job(result, job, controller, logger)
             logger = None
             return result
     except Exception as error:
-        code = error.code if isinstance(error, VideoEditError) else 'DEPENDENCY_UNAVAILABLE' if isinstance(error, ImportError) else 'LOG_IO_ERROR' if isinstance(error, OSError) else 'PIPELINE_ERROR'
-        if logger:
-            try:
-                logger.emit('job_error', error_code=code, error_type=type(error).__name__)
-                logger.close()
-            except (OSError, ValueError):
-                code = 'LOG_IO_ERROR'
-            logger = None
+        code = _close_job_error(error, logger)
+        logger = None
         return _failure_result(error, code, job, controller)
     finally:
         if logger:

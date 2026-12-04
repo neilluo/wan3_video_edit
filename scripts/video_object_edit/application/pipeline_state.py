@@ -284,6 +284,36 @@ def validate_chat_recipient(policy: dict) -> dict:
     return result
 
 
+def _validate_input_material(spec, manifest, role, path, working_hash):
+    input_hash = state.hash_file(path)
+    if input_hash == working_hash:
+        return
+    asset = manifest['assets'][role]
+    metadata = asset.get('metadata')
+    provenance = metadata.get('input_provenance') if isinstance(metadata, dict) else None
+    input_id = role + '_input'
+    original = manifest['assets'].get(input_id)
+    if (not isinstance(provenance, dict) or not isinstance(original, dict)
+            or asset.get('id') != role or metadata.get('role') != role
+            or provenance.get('input_asset_id') != input_id
+            or provenance.get('input_sha256') != input_hash
+            or original.get('id') != input_id or original.get('sha256') != input_hash
+            or original.get('kind') != asset.get('kind')
+            or not isinstance(original.get('metadata'), dict)
+            or original['metadata'].get('origin') != 'user_input'
+            or provenance.get('input_path') != original.get('path')):
+        raise VideoEditError('POLICY_BINDING_MISMATCH', 'Input material differs from its registered normalization provenance')
+    task_id = _identifier(manifest.get('task_id'), code='POLICY_BINDING_MISMATCH')
+    task = spec.project / '.video-edit' / 'tasks' / task_id
+    prepared = state._read_json(str(task), 'plan.context.json')
+    prepared_assets = prepared.get('assets') if isinstance(prepared, dict) else None
+    if (not isinstance(prepared_assets, dict)
+            or prepared_assets.get(role) != asset or prepared_assets.get(input_id) != original
+            or state.hash_file(state.resolve(str(task), original['path'])) != input_hash
+            or state.hash_file(state.resolve(str(task), asset['path'])) != working_hash):
+        raise VideoEditError('POLICY_BINDING_MISMATCH', 'Normalized material differs from its frozen preparation binding')
+
+
 def validate_policy(policy: dict, *, spec: JobSpec, manifest: dict, config: dict) -> dict:
     """Validate caller declarations against runtime inputs, never credentials."""
     if not isinstance(spec, JobSpec) or not isinstance(manifest, dict) or not isinstance(config, dict):
@@ -303,10 +333,11 @@ def validate_policy(policy: dict, *, spec: JobSpec, manifest: dict, config: dict
         raise VideoEditError('POLICY_BINDING_MISMATCH', 'Registered reference binding is malformed')
     reference_hash = _hash(reference.get('sha256'), code='POLICY_BINDING_MISMATCH') if reference is not None else None
     if (result['source_hash'] != source_hash or result['reference_hash'] != reference_hash
-            or state.hash_file(spec.source) != source_hash
-            or (spec.product is None) != (reference is None)
-            or (spec.product is not None and state.hash_file(spec.product) != reference_hash)):
+            or (spec.product is None) != (reference is None)):
         raise VideoEditError('POLICY_BINDING_MISMATCH', 'Consent, job inputs and registered material hashes must agree')
+    _validate_input_material(spec, manifest, 'source', spec.source, source_hash)
+    if reference is not None:
+        _validate_input_material(spec, manifest, 'reference', spec.product, reference_hash)
     if manifest.get('generation_origin') != 'generated':
         raise VideoEditError('POLICY_BINDING_MISMATCH', 'Runtime generation origin differs from the job')
     generation = result['generation']
@@ -336,10 +367,11 @@ def validate_vision_consent(policy: dict, *, spec: JobSpec, manifest: dict) -> d
         raise VideoEditError('POLICY_BINDING_MISMATCH', 'Registered reference binding is malformed')
     reference_hash = _hash(reference.get('sha256'), code='POLICY_BINDING_MISMATCH') if reference is not None else None
     if (result['source_hash'] != source_hash or result['reference_hash'] != reference_hash
-            or state.hash_file(spec.source) != source_hash
-            or (spec.product is None) != (reference is None)
-            or (spec.product is not None and state.hash_file(spec.product) != reference_hash)):
+            or (spec.product is None) != (reference is None)):
         raise VideoEditError('POLICY_BINDING_MISMATCH', 'Consent, job inputs and registered material hashes must agree')
+    _validate_input_material(spec, manifest, 'source', spec.source, source_hash)
+    if reference is not None:
+        _validate_input_material(spec, manifest, 'reference', spec.product, reference_hash)
     return result
 
 

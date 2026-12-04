@@ -470,15 +470,11 @@ def _native_crops(task, specs, infos):
     return decoded
 
 
-def _panels(task, manifest, infos, specs, *, native_full=False):
-    if native_full:
-        # Replace region-None video specs with the full rect only so the native
-        # decode supplies the complete frame; never treat it as the target box.
-        decode_specs = [{**spec, 'region': spec['region'] if spec['region'] is not None
-                         else [0.0, 0.0, 1.0, 1.0]} for spec in specs if spec['pts'] is not None]
-        decoded = _native_crops(task, decode_specs, infos)
-    else:
-        decoded = _native_crops(task, specs, infos)
+def _panels(task, manifest, infos, specs):
+    # The full rect requests native decoding, not a target box.
+    decode_specs = [{**spec, 'region': spec['region'] if spec['region'] is not None
+                     else [0.0, 0.0, 1.0, 1.0]} for spec in specs if spec['pts'] is not None]
+    decoded = _native_crops(task, decode_specs, infos)
     panels, frames = [], []
     for spec in specs:
         identifier, pts, region = spec['asset_id'], spec['pts'], spec['region']
@@ -498,16 +494,11 @@ def _panels(task, manifest, infos, specs, *, native_full=False):
             png_hash = record['sha256'] if payload.startswith(_PNG) else None
             pixel_source = 'registered_image'
         else:
-            record, registered_image = _frame_record(task, manifest, identifier, pts, info,
-                                                     required=True)
+            record, _ = _frame_record(task, manifest, identifier, pts, info, required=True)
             png_hash = record['sha256']
-            if native_full or region is not None:
-                frame = decoded[identifier, pts]
-                image = frame['image']
-                pixel_source = 'native_decode'
-            else:
-                image = registered_image
-                pixel_source = 'registered_preview'
+            frame = decoded[identifier, pts]
+            image = frame['image']
+            pixel_source = 'native_decode'
         native_rect = [0, 0, native_w, native_h]
         item = {'frame_id': record['id'], 'asset_id': identifier, 'asset_sha256': info['asset']['sha256'],
                 'pts': pts, 'time_base': info['time_base'], 'png_sha256': png_hash,
@@ -524,7 +515,7 @@ def _panels(task, manifest, infos, specs, *, native_full=False):
             nx0, ny0, nx1, ny1 = native_rect
             image = image[ny0:ny1, nx0:nx1].copy()
             item['native_pixels_sha256'] = _sha(image.tobytes())
-        elif pts is not None and native_full:
+        elif pts is not None:
             item['rgb_conversion'] = frame['rgb_conversion']
         item['pixel_source'] = pixel_source
         item['elapsed_seconds'] = (float(Fraction(pts - info['origin_pts']) * Fraction(*info['time_base']))
@@ -708,7 +699,7 @@ def build_evidence(task: Path, role: str, output_dir: Path, *,
             'covered_segments': sum(bool(segment['sampled_pts']) for segment in segments),
             'omitted_segments': sum(not segment['sampled_pts'] for segment in segments)}
         coverage['mode'] = 'visual_change_overview'
-    panels, frames = _panels(task, current, infos, specs, native_full=True)
+    panels, frames = _panels(task, current, infos, specs)
     image = _mosaic_compact(panels, frames)
     bindings = {'schema_version': _VERSION, 'role': role, 'max_frames': max_frames,
                 'image_size': _png_size(image),

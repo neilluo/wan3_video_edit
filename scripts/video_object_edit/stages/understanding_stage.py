@@ -332,24 +332,25 @@ class EditUnderstandingService:
             require_bailian(binding.get('model_identity'))
             verify_model_identity(binding.get('model_identity'), config['snapshot']['model'],
                                   binding=binding, config_fingerprint=config['fingerprint'])
-            self._checked_understanding(response['value'], evidence, payload=payload)
+            value = self._checked_understanding(response['value'], evidence, payload=payload)
             bound(evidence['image_path'])
             if state.hash_file(evidence['image_path']) != evidence['image_sha256']:
                 _fail('EVIDENCE_BINDING_MISMATCH')
             if evidence.get('metadata_path'):
                 bound(evidence['metadata_path'])
+            return value
 
         cached_path = self.task / 'v2' / (key + '.json')
         cached = _read(cached_path)
         if cached is not None:
             try:
                 bound(cached_path)
-                check(cached, cached['evidence'])
+                value = check(cached, cached['evidence'])
             except Exception as error:
                 code = error.code if isinstance(error, VideoEditError) else 'PLANNING_CACHE_INVALID'
                 raise _FrozenPlanningError(code, 'Frozen planning response is invalid; do not replace it') from None
             self._record_call(key, cached.get('metrics'), cached=True)
-            return cached['value'], cached['evidence']
+            return value, cached['evidence']
         if requests is not None:
             if not isinstance(requests, list) or len(requests) > _SAMPLING['supplement_source_frames']:
                 _fail('NEEDS_EVIDENCE')
@@ -381,11 +382,11 @@ class EditUnderstandingService:
         if (state.fingerprint(payload) != payload_hash
                 or state.fingerprint(evidence) != evidence_hash):
             _fail('EVIDENCE_BINDING_MISMATCH')
-        check(response, evidence)
+        value = check(response, evidence)
         self._record_call(key, response.get('metrics'), cached=False)
         self.store.write(key + '.json', {'value': response['value'], 'evidence': evidence,
                                    'input_binding': response['input_binding'], 'metrics': response.get('metrics')})
-        return response['value'], evidence
+        return value, evidence
 
     def _evidence_call(self, args):
         if args[:3] != ['inspect', '--task', str(self.task)]:
@@ -727,9 +728,8 @@ class EditUnderstandingService:
         current_payload = payload
         current_key = base_key
         applied = previous_answers[-1]['option_id'] if previous_answers else None
-        raw, evidence = self.review(current_payload, cache_key=current_key, evidence_override=evidence)
+        value, evidence = self.review(current_payload, cache_key=current_key, evidence_override=evidence)
         manifest = self.store.manifest()
-        value = self._checked_understanding(raw, evidence)
         if value['status'] == 'READY' and applied is not None and value.get('applied_option_id') != applied:
             _fail('USER_CHOICE_NOT_APPLIED')
         while value['status'] != 'READY' or self._ambiguous_ready(value, applied=applied):
@@ -738,9 +738,8 @@ class EditUnderstandingService:
                     'request': value['frame_requests'], 'answers': current_payload.get('user_answers', []),
                     'evidence': evidence['image_sha256']})[:10]
                 current_key = followup_base + '-followup'
-                raw, evidence = self._followup(value, evidence, followup_base, current_payload, manifest)
+                value, evidence = self._followup(value, evidence, followup_base, current_payload, manifest)
                 manifest = self.store.manifest()
-                value = self._checked_understanding(raw, evidence)
                 if (value['status'] == 'READY' and applied is not None
                         and value.get('applied_option_id') != applied):
                     _fail('USER_CHOICE_NOT_APPLIED')
@@ -753,9 +752,8 @@ class EditUnderstandingService:
             answers = self.decisions.answers(through_sequence=self._round_base + self._round_questions)
             current_payload = {**payload, 'user_answers': answers}
             current_key = base_key + '-a' + state.fingerprint(answers)[:12]
-            raw, evidence = self.review(current_payload, cache_key=current_key, evidence_override=evidence)
+            value, evidence = self.review(current_payload, cache_key=current_key, evidence_override=evidence)
             manifest = self.store.manifest()
-            value = self._checked_understanding(raw, evidence)
             if value['status'] == 'READY' and value.get('applied_option_id') != applied:
                 _fail('USER_CHOICE_NOT_APPLIED')
         contract = validate('EditContract', value['contract'], context={'manifest': manifest})

@@ -240,8 +240,7 @@ def _stream_geometry(stream):
     return sar, rotation
 
 
-def probe(path, *, kind='video', mode='offline'):
-    path = _local(path)
+def _probe_file(path, kind, mode):
     if mode not in {'offline', 'generate', 'source'} or kind not in {'video', 'image'}:
         _fail('MEDIA_ARGUMENT_ERROR', 'unknown probe kind/mode')
     limit = (20 if kind == 'image' else 100) * 1024 * 1024
@@ -253,7 +252,9 @@ def probe(path, *, kind='video', mode='offline'):
         _fail('MEDIA_UNSUPPORTED', 'local file is not an MP4 input')
     if kind == 'image' and not (signature.startswith(b'\xff\xd8\xff') or signature[:8] == b'\x89PNG\r\n\x1a\n'):
         _fail('IMAGE_UNSUPPORTED', 'local file is not a JPEG/PNG input')
-    data = _ffprobe(path, '-show_streams', '-show_format')
+
+
+def _probe_basic(data, size, kind):
     streams = data.get('streams', [])
     videos = [s for s in streams if s.get('codec_type') == 'video']
     if len(videos) != 1:
@@ -263,8 +264,44 @@ def probe(path, *, kind='video', mode='offline'):
     lower, upper = (240, 8000) if kind == 'image' else (240, 4096)
     if not (lower <= width <= upper and lower <= height <= upper) or max(width / height, height / width) > 8:
         _fail('RESOURCE_LIMIT', 'unsupported dimensions or aspect ratio')
-    basic = {'kind': kind, 'width': width, 'height': height, 'streams': streams,
-             'size_bytes': path.stat().st_size, 'format': data.get('format', {})}
+    return {'kind': kind, 'width': width, 'height': height, 'streams': streams,
+            'size_bytes': size, 'format': data.get('format', {})}
+
+
+def _working_video_geometry(path, basic):
+    width, height = basic['width'], basic['height']
+    stream = next(s for s in basic['streams'] if s.get('codec_type') == 'video')
+    if width * height > 4096 ** 2 or width % 2 or height % 2:
+        _fail('RESOURCE_LIMIT', 'video must have even supported dimensions')
+    if path.suffix.lower() != '.mp4' or stream.get('codec_name') != 'h264' or 'mp4' not in basic['format'].get('format_name', ''):
+        _fail('MEDIA_UNSUPPORTED', 'input must be actual MP4/H.264')
+    sar, rotation = _stream_geometry(stream)
+    if sar != 1 or rotation != 0:
+        _fail('NORMALIZATION_REQUIRED', 'SAR/rotation requires separately consented new asset', exit_code=3)
+    if stream.get('field_order') not in (None, 'unknown', 'progressive'):
+        _fail('INTERLACE_UNSUPPORTED', 'interlaced stream not supported')
+    color = _color(stream)
+    _reject_hdr(color)
+    return {'color': color, 'sar': [sar.numerator, sar.denominator], 'rotation': rotation}
+
+
+def _video_timing(index, tb, step, mode):
+    fps = 1 / (step * tb)
+    duration = float(len(index) * step * tb)
+    if not 16 <= fps <= 60 or not 1 <= duration <= (15 if mode in {'generate', 'source'} else 30):
+        _fail('RESOURCE_LIMIT', 'unsupported duration or presentation fps')
+    return {'pts_index': index, 'pts': [f['pts'] for f in index],
+            'time_base': [tb.numerator, tb.denominator], 'origin_pts': index[0]['pts'],
+            'fps': float(fps), 'fps_fraction': [fps.numerator, fps.denominator],
+            'duration': duration, 'frame_count': len(index)}
+
+
+def probe(path, *, kind='video', mode='offline'):
+    path = _local(path)
+    _probe_file(path, kind, mode)
+    data = _ffprobe(path, '-show_streams', '-show_format')
+    basic = _probe_basic(data, path.stat().st_size, kind)
+    width, height = basic['width'], basic['height']
     if kind == 'image':
         with open(path, 'rb') as handle:
             signature = handle.read(8)
@@ -277,34 +314,17 @@ def probe(path, *, kind='video', mode='offline'):
         if image.ndim == 3 and image.shape[2] == 4 and (image[:, :, 3] != 2 ** (image.dtype.itemsize * 8) - 1).any():
             _fail('IMAGE_UNSUPPORTED', 'product image must be opaque')
         return basic
-    if width * height > 4096 ** 2 or width % 2 or height % 2:
-        _fail('RESOURCE_LIMIT', 'video must have even supported dimensions')
-    if path.suffix.lower() != '.mp4' or stream.get('codec_name') != 'h264' or 'mp4' not in data.get('format', {}).get('format_name', ''):
-        _fail('MEDIA_UNSUPPORTED', 'input must be actual MP4/H.264')
-    sar, rotation = _stream_geometry(stream)
-    if sar != 1 or rotation != 0:
-        _fail('NORMALIZATION_REQUIRED', 'SAR/rotation requires separately consented new asset', exit_code=3)
-    if stream.get('field_order') not in (None, 'unknown', 'progressive'):
-        _fail('INTERLACE_UNSUPPORTED', 'interlaced stream not supported')
-    color = _color(stream)
-    _reject_hdr(color)
+    geometry = _working_video_geometry(path, basic)
     index, tb, step = _pts_index(path)
-    fps = 1 / (step * tb)
-    duration = float(len(index) * step * tb)
-    if not 16 <= fps <= 60 or not 1 <= duration <= (15 if mode in {'generate', 'source'} else 30):
-        _fail('RESOURCE_LIMIT', 'unsupported duration or presentation fps')
-    audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
-    basic.update({'pts_index': index, 'pts': [f['pts'] for f in index],
-                  'time_base': [tb.numerator, tb.denominator], 'origin_pts': index[0]['pts'],
-                  'fps': float(fps), 'fps_fraction': [fps.numerator, fps.denominator],
-                  'duration': duration, 'frame_count': len(index), 'color': color,
-                  'sar': [sar.numerator, sar.denominator], 'rotation': rotation,
-                  'audio': _audio_info(path, audio) if audio else None})
+    basic.update(_video_timing(index, tb, step, mode))
+    basic.update(geometry)
+    audio = next((s for s in basic['streams'] if s.get('codec_type') == 'audio'), None)
+    basic['audio'] = _audio_info(path, audio) if audio else None
     return basic
 
 
 def _input_probe(path, kind):
-    """Content-based inspection of an unnormalized user input; never a Wan gate."""
+    """Return input info, raw probe data and decoded timing; never working metadata."""
     path = _local(path)
     limit = (20 if kind == 'image' else 100) * 1024 * 1024
     size = path.stat().st_size
@@ -372,7 +392,7 @@ def _input_probe(path, kind):
             info['orientation'] = orientation
         if not (240 <= width <= 8000 and 240 <= height <= 8000) or max(width / height, height / width) > 8:
             _fail('RESOURCE_LIMIT', 'unsupported dimensions or aspect ratio')
-        return info
+        return info, data, None
     if not formats.intersection({'mov', 'mp4', 'matroska', 'webm', 'avi'}):
         _fail('MEDIA_UNSUPPORTED', 'video input must use a supported self-contained container')
     if codec not in {'h264', 'hevc', 'vp8', 'vp9', 'av1', 'mpeg4', 'mpeg2video', 'mjpeg'}:
@@ -395,7 +415,7 @@ def _input_probe(path, kind):
                  'frame_count': len(index), 'fps': float(fps), 'duration': duration,
                  'pts_index': index,
                  'audio_codec': audio.get('codec_name') if audio else None})
-    return info
+    return info, data, (index, tb, step)
 
 
 def _stage_output(task, name):
@@ -421,14 +441,22 @@ def _publish_output(destination, temporary):
 
 def normalize_video(input_path, task):
     """Normalize into a task-local MP4 without modifying the registered input."""
-    info = _input_probe(input_path, 'video')
+    info, data, timing = _input_probe(input_path, 'video')
     path = Path(info['path'])
     copy_stream = info['codec_name'] == 'h264'
     needs_geometry = info['sar'] != [1, 1] or info['rotation'] != 0
     mp4_native = (path.suffix.lower() == '.mp4' and 'mp4' in info['format_name']
                   and info['width'] % 2 == 0 and info['height'] % 2 == 0)
     if copy_stream and mp4_native and not needs_geometry:
-        working = probe(path, kind='video', mode='source')
+        path = _local(path)
+        _probe_file(path, 'video', 'source')
+        working = _probe_basic(data, path.stat().st_size, 'video')
+        geometry = _working_video_geometry(path, working)
+        index, tb, step = timing
+        working.update(_video_timing(index, tb, step, 'source'))
+        working.update(geometry)
+        audio = next((s for s in working['streams'] if s.get('codec_type') == 'audio'), None)
+        working['audio'] = _audio_info(path, audio) if audio else None
         return {'method': 'identity', 'working_path': str(path), 'input': info,
                 'metadata': working, 'time_source': 'original_decoded_pts'}
     destination, temporary = _stage_output(task, 'source.mp4')
@@ -504,7 +532,7 @@ def normalize_video(input_path, task):
 def normalize_image(input_path, task):
     """Flatten alpha onto white into an opaque working PNG; JPEG/PNG pass through unchanged."""
     from video_object_edit.contracts import VideoEditError
-    info = _input_probe(input_path, 'image')
+    info, _, _ = _input_probe(input_path, 'image')
     path = Path(info['path'])
     if (path.suffix.lower() in {'.jpg', '.jpeg'} and info['codec_name'] == 'mjpeg') or (
             path.suffix.lower() == '.png' and info['codec_name'] == 'png' and not info.get('has_alpha')):

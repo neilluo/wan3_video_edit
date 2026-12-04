@@ -62,7 +62,9 @@
 | 生成 | `generation_stage.GenerationService`；供应商任务 / 下载视频 | 现有授权、同快照冻结、至多一次提交、等待下载 |
 | 交付 | `delivery_stage.DeliveryService`；技术交付回执 | 音频封装与本地技术校验 |
 
-素材准备先保存 `source_input` / `reference_input` 原件，再制作 `source` / `reference` 工作素材。normalizer 严格校验后输出 metadata，prepare 直接复用，不再次 probe。内部域仍为 MP4/H.264 与不透明 JPEG/PNG；源工作视频满足 source 域 1–15 秒、16–60fps 与既有尺寸、旋转、SAR、色彩要求。源完整真实 PTS 索引保留在 metadata，prepare 只先登记完整参考图帧，不每秒预抽源 PNG，不写旧 `pending_frame_batches` / `initial_batch_limit`；后续理解或 inspect 按需登记源帧。
+素材准备先保存 `source_input` / `reference_input` 原件，再制作 `source` / `reference` 工作素材。normalizer 严格校验后输出 metadata，prepare 直接复用，不再次 probe；兼容原生视频复用同次输入探测事实完成 source 域严格校验，转码 / 重封装后的输出仍独立 probe，不把原始输入接受条件当作工作素材条件。内部域仍为 MP4/H.264 与不透明 JPEG/PNG；源工作视频满足 source 域 1–15 秒、16–60fps 与既有尺寸、旋转、SAR、色彩要求。源完整真实 PTS 索引保留在 metadata，prepare 只先登记完整参考图帧，不每秒预抽源 PNG，不写旧 `pending_frame_batches` / `initial_batch_limit`；后续理解或 inspect 按需登记源帧。
+
+授权校验绑定工作素材 hash；原件与工作素材字节不同时，按 `input_provenance` 核对冻结的准备记录及两端实际文件，不要求转换前后 hash 相等。生成授权与视觉外发共用这一来源校验，仍分别保留各自的许可边界。
 
 理解仍全量解码统计 RGB 分组，不因源 PNG 按需登记而免看原视频。≤6 个 distinct RGB 组可用代表帧，其余按数值变化段选择简单源通常 7 张、复杂源最多 16 张源帧，加完整参考图；全作业一次补证后最多 17 张源帧。数值分段不是硬镜头锁，也不是语义穷举。证据版本为 `v2-evidence/2`，规划身份为 `grounded-edit-contract/37`。
 
@@ -120,7 +122,7 @@ Wan 的真实 HTTP/OSS 由 bailian_video 承担：各自校验上传、异步 PO
 
 - 已清：配置选路与校验移至 `engine/configuration`，作业 / 阶段 / Wan 不再反向调用 CLI 配置实现；冻结配置读取归 `storage/job_store`。Plan 发布也归存储，controller 不借用引擎命令实现；重复失败结果与 Prompt 留痕分别为 `_failure_result`、`log_prompt`，停点共用 `_UNTIL_ORDER`。
 - 共享边界：CLI 与配置的相同错误 / 模块加载 / 绝对路径检查归 `engine/runtime` 一份实现；控制器共用具体 `_generate_and_deliver` 尾段。DeliveryService 仅消费 store，不注入未使用的引擎和 journal。
-- 有意保留：configuration 与 Wan 的具体能力 / 冻结绑定核验按函数调用时机延迟加载；GenerationService 与 submit 各自完成只读冻结核验，各入口 logger 关闭和 legacy 恢复保持自己的生命周期。
+- 有意保留：configuration 与 Wan 的具体能力 / 冻结绑定核验按函数调用时机延迟加载；GenerationService 与 submit 各自完成只读冻结核验。`run/analyze/generate` 复用具体控制器装配、结果补字段和日志收尾函数，但 JobStore 创建 / 绑定、预检、锁、早停与 `finally` 仍由各入口保持原时机，legacy 恢复不合并。
 - 不同安全时点的读取（首次冻结、提交前复核）保持独立校验，不为减少重复行数合并。
 
 目录和职责收敛不等于完整的单向供应商抽象；冻结与提交仍绑定当前 Wan 的一次提交语义，不宣称后端已可替换。JobStore 的共享作业上下文和多个状态 / 索引仍需按上文权威范围理解，不能因同名合并。
