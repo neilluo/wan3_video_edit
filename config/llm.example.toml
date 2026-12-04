@@ -1,0 +1,7 @@
+# 非秘密模板；复制到外部项目 .video-edit/llm.toml 并显式填写区域/空间。
+# 不是可在线调用的默认配置；不要填写或保存 Key 值。
+schema_version = "video-edit-llm/1"
+model = "qwen4-max"
+region = "" # cn-beijing 或 ap-southeast-1
+workspace_id = "" # 必填，由调用方确认实际业务空间
+api_key_env = "DASHSCOPE_API_KEY"

@@ -38,6 +38,98 @@ _CONFIGURATION_REPORT_SCHEMA = 'video-edit-configuration-report/1.0'
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 
 
+def _llm_snapshot(data):
+    snapshot = _module('video_object_edit.adapters.bailian').normalize_bailian_config(data)
+    _reject_secrets(data)
+    _module('video_object_edit.contracts').non_secret(data, _environment=False)
+    return snapshot
+
+
+def llm_config_from_dict(record, project):
+    fields = {'schema_version', 'source_path', 'source_file_sha256', 'snapshot', 'fingerprint'}
+    if not isinstance(record, dict) or set(record) != fields or record['schema_version'] != 'video-edit-frozen-llm/1':
+        _error('LLM_CONFIG_INVALID', '冻结 LLM 配置字段或版本无效', 3)
+    source = _config_path(record['source_path'])
+    if source != _config_path(Path(project) / '.video-edit' / 'llm.toml'):
+        _error('LLM_CONFIG_INVALID', '冻结 LLM 配置来源不属于本项目', 3)
+    _sha(record['source_file_sha256'], 'source_file_sha256')
+    snapshot = record['snapshot']
+    if not isinstance(snapshot, dict) or set(snapshot) != {'schema_version', 'model', 'region', 'workspace_id',
+                                                          'api_key_env', 'base_url', 'call_parameters'}:
+        _error('LLM_CONFIG_INVALID', '冻结 LLM 有效配置字段无效', 3)
+    data = {k: v for k, v in snapshot.items() if k not in {'base_url', 'call_parameters'}}
+    expected = _module('video_object_edit.adapters.bailian').normalize_frozen_bailian_config(data)
+    _reject_secrets(data)
+    _module('video_object_edit.contracts').non_secret(data, _environment=False)
+    if snapshot != expected or record['fingerprint'] != _config_fingerprint({k: v for k, v in record.items() if k != 'fingerprint'}):
+        _error('LLM_CONFIG_CHANGED', '冻结配置、调用参数或指纹改变；请新建分析', 3)
+    return record
+
+
+def frozen_llm_config(project, job_root, *, create=False):
+    source = _config_path(Path(project) / '.video-edit' / 'llm.toml')
+    path = _config_path(Path(job_root) / 'llm-config.json')
+    payload = _config_bytes(path, optional=True)
+    if payload is not None:
+        return llm_config_from_dict(_config_json(payload), project)
+    if not create:
+        _error('LLM_CONFIG_REQUIRED', '作业缺少冻结 LLM 配置；不能迁移旧推理作业，请新建分析', 3)
+    raw = _config_bytes(source, optional=True)
+    if raw is None:
+        _error('LLM_CONFIG_REQUIRED', '请按非秘密模板显式配置项目 .video-edit/llm.toml；不猜业务空间', 3)
+    try:
+        source_text = raw.decode('utf-8')
+    except UnicodeError:
+        _error('LLM_CONFIG_INVALID', 'LLM 配置须为 UTF-8 TOML', 3)
+    _module('video_object_edit.contracts').non_secret(source_text, _environment=False)
+    if re.search(r'(?i)\bsk-[A-Za-z0-9_-]+|\b(?:api_key|authorization|password|secret)\s*[=:]', source_text):
+        _error('SECRET_FIELD_FORBIDDEN', 'LLM 源配置包括注释也不能含凭据；不保存源哈希', 3)
+    snapshot = _llm_snapshot(_config_toml(raw))
+    record = {'schema_version': 'video-edit-frozen-llm/1', 'source_path': str(source),
+              'source_file_sha256': hashlib.sha256(raw).hexdigest(), 'snapshot': snapshot}
+    record['fingerprint'] = _config_fingerprint(record)
+    if _config_bytes(source) != raw:
+        _error('LLM_CONFIG_CHANGED', '首次调用前 LLM 配置源发生变化', 3)
+    _module('video_object_edit.storage.state').atomic_json(str(job_root), path.name, record, create_only=True)
+    return llm_config_from_dict(record, project)
+
+
+def resolve_llm_config(project) -> dict:
+    """Read-only source view for precheck; never publishes job or frozen records."""
+    project = _absolute(project, exists=True, directory=True)
+    source = _config_path(project / '.video-edit' / 'llm.toml')
+    if not source.parent.is_dir():
+        _llm_config_missing(source)
+    raw = _config_bytes(source, optional=True)
+    if raw is None:
+        _llm_config_missing(source)
+    try:
+        source_text = raw.decode('utf-8')
+    except UnicodeError:
+        _error('LLM_CONFIG_INVALID', 'LLM 配置须为 UTF-8 TOML', 3)
+    _module('video_object_edit.contracts').non_secret(source_text, _environment=False)
+    if re.search(r'(?i)\bsk-[A-Za-z0-9_-]+|\b(?:api_key|authorization|password|secret)\s*[=:]', source_text):
+        _error('SECRET_FIELD_FORBIDDEN', 'LLM 源配置包括注释也不能含凭据；不保存源哈希', 3)
+    snapshot = _llm_snapshot(_config_toml(raw))
+    record = {'schema_version': 'video-edit-frozen-llm/1', 'source_path': str(source),
+              'source_file_sha256': hashlib.sha256(raw).hexdigest(), 'snapshot': snapshot}
+    record['fingerprint'] = _config_fingerprint(record)
+    if _config_bytes(source) != raw:
+        _error('LLM_CONFIG_CHANGED', '读取期间 LLM 配置源发生变化', 3)
+    return llm_config_from_dict(record, project)
+
+
+def _llm_config_missing(source):
+    _error('LLM_CONFIG_REQUIRED',
+           f'DashScope/百炼聊天配置缺失: {source}；需显式填写 workspace_id、region、api_key_env，不猜业务空间',
+           3, {'provider': 'dashscope-bailian', 'source_path': str(source), 'missing': ['llm.toml'],
+               'required_fields': ['workspace_id', 'region', 'api_key_env']})
+
+
+def llm_parameters(config, role):
+    return dict(config['snapshot']['call_parameters'][role])
+
+
 def _config_path(value) -> Path:
     if not isinstance(value, (str, Path)):
         _error('UNSAFE_PATH', '配置路径须为绝对路径字符串或 Path')

@@ -1,4 +1,4 @@
-"""Hash-bound, preview-only V2 evidence for one qodercli --attachment.
+"""Hash-bound, preview-only V2 evidence for one model image attachment.
 
 Only the supplied engine callback registers missing frames. This module never
 writes a manifest, confirms action alignment, or supplies native repair donors.

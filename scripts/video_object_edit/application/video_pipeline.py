@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import threading
 from typing import TYPE_CHECKING
@@ -130,6 +131,44 @@ def _preflight_generation_config(project, config_path, engine):
     return validated
 
 
+def precheck_model(project):
+    """Local-only DashScope preflight; no job, materials, llm-config or network."""
+    from video_object_edit.adapters.bailian import BailianClient, dependency_status
+    from video_object_edit.engine.configuration import resolve_llm_config
+    try:
+        project = Path(project)
+        report = BailianClient(resolve_llm_config(project), project).precheck()
+        report['completed'] = report['configuration_status'] == 'READY'
+        return report
+    except VideoEditError as error:
+        details = error.details if isinstance(error.details, dict) else {}
+        missing = list(details.get('missing') or [])
+        missing.extend(field for field in details.get('required_fields', []) if field not in missing)
+        return {'provider': details.get('provider', 'dashscope-bailian'),
+                'configuration_status': 'NOT_READY', 'credential_present': False,
+                'dependencies': dependency_status(), 'network_checked': False,
+                'error_code': error.code, 'message': error.message, 'missing': missing,
+                'completed': False}
+
+
+def _inherit_model_environment(result, args, arguments):
+    if (not isinstance(result, dict) or result.get('error_code') != 'MISSING_API_KEY'
+            or result.get('provider') != 'dashscope-bailian'
+            or result.get('network_checked') is not False
+            or os.environ.get('_VIDEO_EDIT_LOGIN_ENV') == '1'):
+        return
+    shell = os.environ.get('SHELL', '/bin/zsh' if sys.platform == 'darwin' else '')
+    if shell not in ('/bin/zsh', '/bin/bash') or not os.path.isfile(shell):
+        _fail('ENVIRONMENT_RECOVERY_UNAVAILABLE')
+    forwarded = list(arguments)
+    if args.command in ('analyze', 'run') and result.get('request_ref'):
+        if not any(arg.split('=', 1)[0] == '--request-ref' for arg in forwarded):
+            forwarded += ['--request-ref', result['request_ref']]
+    entry = str(Path(__file__).resolve().parents[2] / 'video_pipeline.py')
+    os.execve(shell, [shell, '-lic', 'exec "$@"', 'video-pipeline', sys.executable,
+                      '-B', entry, *forwarded], {**os.environ, '_VIDEO_EDIT_LOGIN_ENV': '1'})
+
+
 def _derive_run_ref(data, validated=None):
     checked = JobSpec.from_dict({**data, 'request_ref': 'auto'})
     configuration = None
@@ -167,11 +206,9 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
             validated = _preflight_generation_config(Path(data['project']), data.get('config'), engine)
         if data.get('request_ref') is None:
             if not isinstance(data.get('source'), str) or not isinstance(data.get('product'), str):
-                intent_response = IntentClassifier(vision_client, semaphore).classify(data.get('target'))
-                if intent_response['value']['intent'] != 'VIDEO_EDIT':
-                    return _intent_stop(data, intent_response, None)
-                raise VideoEditError('GENERATION_INPUT_REQUIRED', '已识别为视频编辑，但当前流程需要原视频和参考图。')
-            data['request_ref'] = _derive_run_ref(data, validated)
+                data['request_ref'] = 'edit-' + state.fingerprint({k: data.get(k) for k in ('project', 'target', 'mode')})[:24]
+            else:
+                data['request_ref'] = _derive_run_ref(data, validated)
         job = PipelineJob(Path(data['project']), data['request_ref'])
         if data.get('mode') == 'GENERATE' and _read(job.root / 'checkpoint.json') is None:
             validated = validated or _preflight_generation_config(job.project, data.get('config'), engine)
@@ -199,10 +236,21 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
                 if validated is None:
                     _fail('CONFIG_PREFLIGHT_REQUIRED')
                 verify_config_source(validated)
+            from video_object_edit.observability.pipeline_log import PipelineLogger
+            trace_id = state.fingerprint({'project': str(job.project), 'request_ref': job.request_ref})[:32]
+            logger = PipelineLogger(job.root / 'logs', trace_id)
             if not _generation_committed(task, cp['phase'] if cp else 'CREATED'):
                 cached_intent = _read(job.root / 'edit-intent.json')
+                if cp and cached_intent is not None:
+                    read_bound_job_record(job, cp, 'edit-intent.json')
+                if cp and (job.root / 'llm-config.json').exists():
+                    read_bound_job_record(job, cp, 'llm-config.json')
+                if cached_intent is None and data.get('policy') is not None:
+                    from video_object_edit.application.pipeline_state import validate_chat_recipient
+                    validate_chat_recipient(_read(data['policy']))
                 if cached_intent is not None or intent_response is None:
-                    intent_response = IntentClassifier(vision_client, semaphore).classify(
+                    intent_response = IntentClassifier(vision_client, semaphore, project=job.project, job_root=job.root,
+                        logger=logger, allow_new=cp is None).classify(
                         data.get('target'), cached=cached_intent)
                 if intent_response['value']['intent'] == 'NOT_VIDEO_EDIT':
                     return _intent_stop(data, intent_response, job)
@@ -217,13 +265,12 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
                     for name in ('project', 'source', 'product', 'config', 'policy')}})
             else:
                 spec = JobSpec.from_dict(data)
-            from video_object_edit.observability.pipeline_log import PipelineLogger
-            trace_id = state.fingerprint({'project': str(spec.project), 'request_ref': spec.request_ref})[:32]
-            logger = PipelineLogger(job.root / 'logs', trace_id)
             if isinstance(engine, EngineCLI):
                 engine.logger = logger
             cp = cp or {'phase': 'CREATED', 'artifacts': {}}
             store = JobStore(spec, job, cp, logger)
+            if (job.root / 'llm-config.json').exists():
+                store.bind(job.root / 'llm-config.json')
             task_engine = TaskEngine(store, engine)
             journal = PromptJournal(store)
             decisions = DecisionSession(store, journal, choice=choice)
@@ -267,7 +314,7 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
             logger.close()
 
 
-def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, choice=None, *, prompt_preview=False):
+def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, choice=None):
     """Execute an analysis job with cumulative stop points (intent/understanding/prompt)."""
     logger = None
     job = controller = None
@@ -289,11 +336,11 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
         job = PipelineJob(Path(data['project']), data['request_ref'])
         with job.lock():
             cp = job.load_state()
-            if prompt_preview and ((job.root / 'confirmed-plan.json').exists()
+            if ((job.root / 'confirmed-plan.json').exists()
                     or (job.root / 'generate-association.json').exists()
                     or ((cp is not None or (job.root / 'spec.json').exists())
                         and _read(job.root / 'analysis-request.json') is None)):
-                raise VideoEditError('MODE_MISMATCH', '此标识已关联其他作业，不能用作预览。')
+                raise VideoEditError('MODE_MISMATCH', '此标识已关联其他作业，不能用于分析。')
             if cp:
                 for relative, digest in cp['artifacts'].items():
                     if state.hash_file(str(job.project / relative)) != digest:
@@ -301,10 +348,21 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
             _save_analysis_request(job, data)
             _save_analysis_progress(job, until)
             task = Path(cp['task_path']) if cp and cp.get('task_path') else None
+            from video_object_edit.observability.pipeline_log import PipelineLogger
+            trace_id = state.fingerprint({'project': str(job.project), 'request_ref': job.request_ref})[:32]
+            logger = PipelineLogger(job.root / 'logs', trace_id)
             if not _generation_committed(task, cp['phase'] if cp else 'CREATED'):
                 cached_intent = _read(job.root / 'edit-intent.json')
+                if cp and cached_intent is not None:
+                    read_bound_job_record(job, cp, 'edit-intent.json')
+                if cp and (job.root / 'llm-config.json').exists():
+                    read_bound_job_record(job, cp, 'llm-config.json')
+                if cached_intent is None and data.get('policy') is not None:
+                    from video_object_edit.application.pipeline_state import validate_chat_recipient
+                    validate_chat_recipient(_read(data['policy']))
                 if cached_intent is not None or intent_response is None:
-                    intent_response = IntentClassifier(vision_client, semaphore).classify(
+                    intent_response = IntentClassifier(vision_client, semaphore, project=job.project, job_root=job.root,
+                        logger=logger, allow_new=cp is None).classify(
                         data.get('target'), cached=cached_intent)
                 if intent_response['value']['intent'] == 'NOT_VIDEO_EDIT':
                     return _intent_stop(data, intent_response, job)
@@ -312,9 +370,6 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
                     prompt_log.validate_prompt(data.get('target'))
             if data.get('source') and data.get('product'):
                 _save_analysis_materials(job, data)
-            from video_object_edit.observability.pipeline_log import PipelineLogger
-            trace_id = state.fingerprint({'project': str(data['project']), 'request_ref': data['request_ref']})[:32]
-            logger = PipelineLogger(job.root / 'logs', trace_id)
             cp = cp or {'phase': 'CREATED', 'artifacts': {}}
             if data.get('source') and data.get('product'):
                 job_data = {k: v for k, v in data.items()}
@@ -323,6 +378,8 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
             else:
                 job_spec = AnalysisSpec.from_dict(data)
             store = JobStore(job_spec, job, cp, logger)
+            if (job.root / 'llm-config.json').exists():
+                store.bind(job.root / 'llm-config.json')
             store.bind(job.root / 'analysis-request.json')
             if data.get('source') and data.get('product'):
                 store.bind(job.root / 'analysis-materials.json')
@@ -456,8 +513,8 @@ def run_job(spec, vision_client=None, engine_client=None, choice=None) -> dict:
     return _run_job(spec, vision_client, engine_client, choice=choice)
 
 
-def run_analysis(spec, vision_client=None, engine_client=None, choice=None, *, prompt_preview=False) -> dict:
-    return _run_analysis(spec, vision_client, engine_client, choice=choice, prompt_preview=prompt_preview)
+def run_analysis(spec, vision_client=None, engine_client=None, choice=None) -> dict:
+    return _run_analysis(spec, vision_client, engine_client, choice=choice)
 
 
 def _run_generate(spec, vision_client=None, engine_client=None, semaphore=None):
@@ -805,17 +862,8 @@ def run_batch(specs, workers=2, vision_workers=2) -> list[dict]:
         return list(pool.map(lambda item: _run_job(item, semaphore=semaphore), jobs))
 
 
-def _prompt_preview_receipt(result, project):
-    keys = ('completed', 'request_ref', 'choice_kind', 'reason_code', 'error_code',
-            'message', 'question', 'options', 'image_path', 'edit_brief', 'prompt_draft')
-    receipt = {'project': project, 'phase': result.get('phase', 'STOPPED')}
-    receipt.update({key: result[key] for key in keys if key in result})
-    return receipt
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('--prompt-preview', action='store_true', help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest='command', required=True)
     configure = sub.add_parser('configure', allow_abbrev=False)
     configure.add_argument('--project', required=True)
@@ -827,6 +875,10 @@ def main(argv=None):
     repair.add_argument('--config', required=True)
     intent = sub.add_parser('classify-intent', allow_abbrev=False)
     intent.add_argument('--target', required=True)
+    intent.add_argument('--project', required=True)
+    precheck = sub.add_parser('precheck-model', allow_abbrev=False,
+                              help='只读核对百炼聊天配置、本地依赖与 api_key_env 是否存在；不联网')
+    precheck.add_argument('--project', required=True)
     analyze = sub.add_parser('analyze', allow_abbrev=False)
     analyze.add_argument('--project', required=True)
     analyze.add_argument('--target', required=True)
@@ -864,21 +916,13 @@ def main(argv=None):
     batch.add_argument('--vision-workers', type=int, default=2)
     timings = sub.add_parser('timings', allow_abbrev=False)
     timings.add_argument('--log', required=True)
-    args = parser.parse_args(argv)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(arguments)
     try:
-        if args.prompt_preview:
-            if args.command not in ('analyze', 'resume') or args.until not in (None, 'prompt'):
-                raise VideoEditError('MODE_MISMATCH', '预览入口只支持分析及其恢复，且只推进到 Prompt。')
-            args.until = 'prompt'
-            if args.command == 'analyze':
-                if not args.source or not args.product:
-                    raise VideoEditError('GENERATION_INPUT_REQUIRED', '请提供原视频和参考图路径。')
-                if args.request_ref is None:
-                    args.request_ref = f'edit-{uuid4().hex}'
-            for field in ('source', 'product'):
-                value = getattr(args, field)
-                if value and not os.path.isabs(value):
-                    setattr(args, field, os.path.join(os.getcwd(), value))
+        for field in ('source', 'product'):
+            value = getattr(args, field, None)
+            if value and not os.path.isabs(value):
+                setattr(args, field, os.path.join(os.getcwd(), value))
         if args.command == 'configure':
             from video_object_edit.engine.configuration import configure_project
             result = configure_project(Path(args.project), Path(args.from_config),
@@ -887,18 +931,15 @@ def main(argv=None):
         elif args.command == 'repair-config':
             result = repair_generation_config(args.project, args.request_ref, args.config)
         elif args.command == 'classify-intent':
-            response = IntentClassifier().classify(args.target)
-            verdict = response['value']['intent']
-            result = (_intent_rejection(response) if verdict == 'NOT_VIDEO_EDIT' else
-                      _unclear_result(response, args.target, resumable=False) if verdict == 'UNCLEAR' else
-                      {'completed': True, 'phase': 'INTENT_ACCEPTED', 'intent': 'VIDEO_EDIT',
-                       'message': '已识别为视频编辑请求，可以进入编辑流程。',
-                       'reason': response['value']['reason'], 'video': None})
+            result = run_analysis({'project': args.project, 'target': args.target, 'until': 'intent',
+                                   'request_ref': 'intent-' + uuid4().hex})
+        elif args.command == 'precheck-model':
+            result = precheck_model(args.project)
         elif args.command == 'analyze':
             data = {'project': args.project, 'target': args.target,
                     'source': args.source, 'product': args.product,
                     'until': args.until, 'request_ref': args.request_ref}
-            result = run_analysis(data, prompt_preview=args.prompt_preview)
+            result = run_analysis(data)
         elif args.command == 'prompt-tests':
             from video_object_edit.application.prompt_evaluation import run_prompt_tests
             result = run_prompt_tests(args.project, args.cases, args.run_id)
@@ -908,7 +949,7 @@ def main(argv=None):
             result = run_generate(data)
         elif args.command == 'run':
             data = {key: value for key, value in vars(args).items()
-                    if key not in ('command', 'plan_only', 'prompt_preview')}
+                    if key not in ('command', 'plan_only')}
             data['mode'] = 'PLAN_ONLY' if args.plan_only else 'GENERATE'
             result = run_job(data)
         elif args.command == 'batch':
@@ -937,12 +978,8 @@ def main(argv=None):
                 if cp is None:
                     _fail('NOT_FOUND')
                 analysis_marker = _read(job.root / 'analysis-request.json')
-                if args.prompt_preview:
-                    if analysis_marker is None:
-                        raise VideoEditError('MODE_MISMATCH', '预览入口只恢复分析作业；请使用分析回执的 request_ref。')
-                else:
-                    saved = _read(job.root / 'spec.json')
-                    generate_marker = _read(job.root / 'generate-association.json')
+                saved = _read(job.root / 'spec.json')
+                generate_marker = _read(job.root / 'generate-association.json')
             if args.command == 'status':
                 result = cp
             else:
@@ -958,7 +995,7 @@ def main(argv=None):
                         if supplied is not None:
                             resume_data[name] = supplied
                     resume_data['until'] = until
-                    result = run_analysis(resume_data, choice=choice, prompt_preview=args.prompt_preview)
+                    result = run_analysis(resume_data, choice=choice)
                 elif generate_marker is not None:
                     if args.until is not None or args.source is not None or args.product is not None:
                         _fail('MODE_MISMATCH')
@@ -972,11 +1009,13 @@ def main(argv=None):
                     if args.until is not None or args.source is not None or args.product is not None:
                         _fail('MODE_MISMATCH')
                     result = run_job(saved['spec'], choice=choice)
+        _inherit_model_environment(result, args, arguments)
         successful = all(item.get('completed', False) for item in result) if isinstance(result, list) else result.get('completed', True)
-        if args.prompt_preview:
-            result = _prompt_preview_receipt(result, args.project)
+        if isinstance(result, dict) and hasattr(args, 'project'):
+            result['project'] = args.project
         print(json.dumps(redact(result), ensure_ascii=False, allow_nan=False))
-        if successful or (args.prompt_preview and result['phase'] == 'NEEDS_USER_CHOICE'):
+        if successful or (args.command in ('run', 'analyze', 'resume')
+                          and isinstance(result, dict) and result.get('phase') == 'NEEDS_USER_CHOICE'):
             return 0
         return 3 if isinstance(result, dict) and (result.get('phase') == 'NEEDS_USER_CHOICE'
                     or result.get('error_code') in _CONFIG_WAIT_CODES) else 2
@@ -987,8 +1026,8 @@ def main(argv=None):
             result['message'] = error.message
             if isinstance(error.details, dict):
                 result.update(error.details)
-        if args.prompt_preview:
-            result = _prompt_preview_receipt(result, getattr(args, 'project', None))
+        if hasattr(args, 'project'):
+            result['project'] = args.project
         print(json.dumps(redact(result), ensure_ascii=False, allow_nan=False))
         return 2
 

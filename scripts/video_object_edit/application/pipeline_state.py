@@ -277,6 +277,13 @@ def _normalize_policy(policy):
     return result
 
 
+def validate_chat_recipient(policy: dict) -> dict:
+    result = _normalize_policy(policy)
+    if result['vision']['recipient'] != 'bailian':
+        raise VideoEditError('VISION_APPROVAL_REQUIRED', '新聊天外发收件人须明确为 bailian；不改写或沿用旧 qoder-only 许可。', exit_code=3)
+    return result
+
+
 def validate_policy(policy: dict, *, spec: JobSpec, manifest: dict, config: dict) -> dict:
     """Validate caller declarations against runtime inputs, never credentials."""
     if not isinstance(spec, JobSpec) or not isinstance(manifest, dict) or not isinstance(config, dict):
@@ -353,7 +360,7 @@ def automatic_policy(spec: JobSpec, manifest: dict, config: dict) -> dict:
     policy = {'consent_ref': 'auto-' + state.fingerprint(binding)[:32],
               **{key: binding[key] for key in ('project', 'source_hash', 'reference_hash')},
               'expires_at': (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
-              'vision': {'allowed': True, 'recipient': 'qoder',
+              'vision': {'allowed': True, 'recipient': 'bailian',
                          'purpose': spec.target or 'video editing review',
                          'retention': 'provider session policy; local evidence retained for audit'},
               'generation': generation,

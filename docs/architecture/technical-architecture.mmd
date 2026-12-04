@@ -1,8 +1,8 @@
 flowchart TB
     user["用户 / Qoder 宿主<br/>原话、原视频、参考图；展示问题与结果"]
     subgraph app["本地 Python 视频对象编辑技能（无 Web Server）"]
-        preview["宿主预览入口 · prompt_preview.sh<br/>解析真实路径与锁定解释器"]
-        cli["CLI 入口 · video_pipeline.py<br/>classify-intent / analyze / resume / generate / run"]
+        entry["统一入口 · video_pipeline.sh<br/>解析真实 Skill 根、工作根与锁定解释器；薄路由"]
+        cli["业务 CLI · video_pipeline.py<br/>run / analyze / resume / generate / status / prompt-tests"]
         intent["① 意图识别<br/>IntentClassifier"]
         controller["PipelineController<br/>固定顺序编排、阶段停点、恢复、产物交接"]
         subgraph stages["业务阶段模块"]
@@ -18,23 +18,24 @@ flowchart TB
             journal["PromptJournal / PipelineLogger<br/>提示词留痕、事件与耗时"]
             confirmed["ConfirmedPlan<br/>已查看 Plan / Prompt 的生成侧快照"]
         end
-        adapter["QoderVisionClient<br/>子进程 + stream-json<br/>实际模型身份核验"]
+        adapter["ModelClient 单次公开协议<br/>BailianClient / OpenAI SDK<br/>纯 model_identity 核验"]
+        test_responder["TEST_RESPONDER<br/>当前问题/选项推荐；reason 仅入报告<br/>不代生产确认、不授权生成"]
         engine["TaskEngine / EngineCLI<br/>子进程调用 video_edit.py"]
         configuration["engine.configuration<br/>统一配置选路、解析、快照与来源核验"]
         runtime["engine.runtime<br/>延迟模块加载、错误与绝对路径边界"]
         media["本地媒体处理<br/>media.py / FFmpeg / FFprobe / PyAV<br/>素材登记、真实 PTS / FrameID、证据图"]
-        wan["wan.py / httpx<br/>上传、单次生成 POST、轮询、下载"]
+        wan["wan.py：冻结、永久意图、对账<br/>bailian_video / httpx：上传、单次视频 POST、查询、下载"]
     end
-    qoder["已登录的 qodercli<br/>意图：DeepSeek-Flash（纯文本）<br/>Qwen4-Max：编辑理解 / 必要澄清"]
+    bailian_chat["百炼兼容 Chat Completions<br/>qwen4-max<br/>意图 / 理解 / TEST_RESPONDER"]
     oss["DashScope 上传策略 / OSS<br/>原视频与参考图"]
     cloud["DashScope / Wan 异步生成<br/>示例配置：wan3.0-video-prime"]
     disk[("本地 .video-edit<br/>pipelines / tasks / JSON 产物<br/>素材、证据、Prompt、日志、视频")]
 
-    user -->|日常预览与单选回答| preview
-    preview -->|只分析：analyze / resume| cli
-    user -->|直接 CLI：诊断或已授权生成| cli
+    user -->|编辑 / 只看 Prompt / 单选回答| entry
+    entry -->|直接路由六个业务子命令| cli
+    user -->|Python CLI：诊断| cli
     cli -->|新分析入口 / 缓存核验| intent
-    cli -->|analyze / run / resume| controller
+    cli -->|run 默认 GENERATE；analyze PLAN_ONLY；resume 沿冻结模式| controller
     cli -->|generate：载入冻结结果| confirmed
     confirmed -->|不重调理解模型、不重编译 Prompt| controller
     controller -->|准备| material
@@ -44,7 +45,9 @@ flowchart TB
     controller -->|交付| delivery
     intent -->|纯文本分类| adapter
     understanding -->|视觉编辑理解| adapter
-    adapter -->|本机子进程，无工具 / MCP / 推理| qoder
+    cli -->|prompt-tests：仅当前请求、证据和原选项| test_responder
+    test_responder -->|同作业冻结配置；独立推荐调用| adapter
+    adapter -->|文字 / 证据 PNG；产生模型用量，无工具，关闭思考| bailian_chat
     understanding <-->|歧义澄清 / 回答恢复| decisions
     controller -->|读写进度 / 产物绑定| store
     controller -->|暂停 / 决策恢复| decisions
@@ -56,7 +59,7 @@ flowchart TB
     understanding -->|inspect / 补证| engine
     controller -->|普通 Plan CLI 校验| engine
     controller -->|冻结 Plan 发布 / 绑定| store
-    cli -->|生成配置预检| configuration
+    cli -->|首次 LLM 冻结 / 生成配置预检| configuration
     store -->|冻结配置 / 修订核验| configuration
     engine -->|配置命令适配| configuration
     engine -->|运行时边界| runtime
@@ -73,4 +76,4 @@ flowchart TB
     wan -->|HTTPS 单次生成提交 / 状态查询 / 下载| cloud
     wan -->|提交事实 / 下载视频| disk
     delivery -->|交付回执 / 视频| disk
-    cli -->|问题、合同、Prompt 或视频路径| user
+    cli -->|完整回执：project / request_ref / task_id；问题、合同、Prompt 或视频路径| user

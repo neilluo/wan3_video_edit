@@ -1,7 +1,7 @@
 """Wan adapter: bound logical requests and one durable inference intent.
 
-Only this module may handle credentials/network. No provider POST retry or
-implicit generation. Catalogue/host assets are trusted release inputs, not Plans.
+Video HTTP/OSS is owned by bailian_video. This module owns durable intent,
+freezing and reconciliation; no provider POST retry or implicit generation.
 """
 from __future__ import annotations
 
@@ -343,58 +343,18 @@ def freeze_request(task):
             "bindings_hash": frozen["bindings_hash"]}
 
 
-import logging
 import time
 import uuid
+
+from video_object_edit.adapters.bailian_video import (
+    create_client as _client, key_from_env as _key, upload_asset, submit_video, query_task,
+    download_hop, ObservationTimeout as _ObservationTimeout, remaining as _remaining,
+)
 
 # Injectable clock: tests substitute these instead of patching the global time module.
 _monotonic = time.monotonic
 _sleep = time.sleep
 DOWNLOAD_MAX_BYTES = 100 * 1024 * 1024
-
-
-class _NoHTTPDetails(logging.Filter):
-    def filter(self, record):
-        # HTTP libraries can print signed query strings even on success.
-        return False
-
-
-def _client():
-    import httpx
-    for name in ("httpx", "httpcore", "httpcore.connection", "httpcore.http11",
-                 "httpcore.http2", "httpcore.proxy", "httpcore.socks"):
-        logger = logging.getLogger(name)
-        if not any(isinstance(f, _NoHTTPDetails) for f in logger.filters):
-            logger.addFilter(_NoHTTPDetails())
-    return httpx.Client(verify=True, trust_env=False, follow_redirects=False,
-                        transport=httpx.HTTPTransport(verify=True, retries=0), timeout=60)
-
-
-def _contains_key(value, key):
-    if isinstance(value, dict):
-        return any(_contains_key(item, key) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_contains_key(item, key) for item in value)
-    return isinstance(value, str) and key in value
-
-
-def _key(ref):
-    env = ref.get("env") if isinstance(ref, dict) else None
-    if not isinstance(env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env):
-        _fail("CONFIG_INVALID", "Frozen credential environment reference is invalid.")
-    value = os.environ.get(env)
-    if not value or re.search(r"[\x00-\x20\x7f]", value):
-        _fail("MISSING_API_KEY", "Configure the declared API-key variable in the actual Qoder execution environment; do not paste it into chat.", 3)
-    return value
-
-
-def _json(response, code):
-    if response.status_code != 200 or len(response.content) > 1024 * 1024:
-        _fail(code, "Provider response was unsuccessful or oversized.", 4)
-    result = response.json()
-    if not isinstance(result, dict):
-        _fail(code, "Provider response is not a JSON object.", 4)
-    return result
 
 
 def _provider_id(value):
@@ -405,71 +365,6 @@ def _probe_asset(task, asset):
     from video_object_edit.media.media import probe
     probe(str(_path(task, asset["path"])), kind="video" if asset["kind"] == "video" else "image",
           mode="generate")
-
-
-def _trusted_upload_host(pair, host):
-    # Only the authenticated response of the frozen exact policy endpoint may name
-    # the bucket; the canonical hostname is a per-request in-memory allowlist.
-    try:
-        hostname = urlsplit(host).hostname
-    except ValueError:
-        hostname = None
-    if not hostname:
-        _fail("ENDPOINT_NOT_VERIFIED", "Upload policy returned no usable HTTPS host.", 3)
-    hostname = hostname.lower()
-    label, _, domain = hostname.partition(".")
-    audited = domain in {str(item).lower() for item in pair.get("upload_service_domains", ())}
-    exact = {str(item).lower() for item in pair.get("upload_hosts", ())}
-    if (re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", label) is None
-        or not audited or (exact and hostname not in exact)):
-        _fail("ENDPOINT_NOT_VERIFIED", "Upload host is not a valid bucket on an audited OSS service domain of this profile.", 3)
-    _url(host, {hostname}, path="")  # HTTPS, no userinfo/query/fragment/abnormal port.
-    return "https://" + hostname
-
-
-def _upload(client, task, asset, cfg, pair, key):
-    wan = cfg["wan"]
-    policy_url = wan["upload_base_url"].rstrip("/") + "/uploads"
-    _url(policy_url, {pair["policy_host"]}, path=pair["base_path"] + "/uploads")
-    response = client.get(policy_url, headers={"Authorization": "Bearer " + key},
-                          params={"action": "getPolicy", "model": wan["model"]}, timeout=60)
-    data = _json(response, "UPLOAD_FAILED")["data"]
-    if _contains_key(data, key):
-        _fail("UPLOAD_FAILED", "Credential reflection in the upload policy was rejected.", 4)
-    host = _trusted_upload_host(pair, data["upload_host"])
-    valid_until = _monotonic() + float(data["expire_in_seconds"])
-    directory = data["upload_dir"]
-    if (data.get("x_oss_object_acl") != "private" or data.get("x_oss_forbid_overwrite") != "true"
-        or not isinstance(directory, str) or not directory.startswith("dashscope-instant/")
-        or not re.fullmatch(r"[A-Za-z0-9_/-]+", directory) or ".." in directory.split("/")
-        or not 0 < float(data["expire_in_seconds"]) <= 3600):
-        _fail("UPLOAD_FAILED", "Upload policy is not a private, unexpired temporary policy.", 4)
-    path = _path(task, asset["path"])
-    limit = min(100 if asset["kind"] == "video" else 20, float(data["max_file_size_mb"])) * 1024 * 1024
-    if not 0 < path.stat().st_size <= limit:
-        _fail("UPLOAD_FAILED", "Media exceeds the policy or plugin size limit.", 4)
-    suffix = path.suffix.lower()
-    if suffix not in ({".mp4"} if asset["kind"] == "video" else {".jpg", ".jpeg", ".png"}):
-        _fail("ASSET_INVALID", "Upload media file type is unsupported.")
-    # Unique names avoid partial-upload retry colliding with forbid-overwrite.
-    object_key = directory.rstrip("/") + "/" + uuid.uuid4().hex + suffix
-    fields = {"OSSAccessKeyId": (None, data["oss_access_key_id"]),
-              "Signature": (None, data["signature"]), "policy": (None, data["policy"]),
-              "x-oss-object-acl": (None, "private"), "x-oss-forbid-overwrite": (None, "true"),
-              "key": (None, object_key), "success_action_status": (None, "200")}
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != asset["sha256"]:
-            _fail("ASSET_CHANGED", "Media changed before upload.", 3)
-        stream.seek(0)
-        if _monotonic() >= valid_until:
-            _fail("UPLOAD_FAILED", "Upload policy expired before transfer.", 4)
-        fields["file"] = (object_key.rsplit("/", 1)[1], stream)
-        client.cookies.clear()
-        response = client.post(host, files=fields, timeout=180)
-        if response.status_code != 200:  # Never follow/replay any POST redirect.
-            _fail("UPLOAD_FAILED", "Temporary media upload failed; no inference was submitted.", 4)
-    return "oss://" + object_key
 
 
 def submit(task):
@@ -517,7 +412,8 @@ def submit(task):
                 with locked(task):
                     _ensure_not_submitted(task)
                     check_binding()
-                media["url"] = _upload(client, task, manifest["assets"][name], cfg, pair, key)
+                media["url"] = upload_asset(client, _path(task, manifest["assets"][name]['path']),
+                                            manifest["assets"][name], cfg, pair, key)
             with locked(task):
                 _ensure_not_submitted(task)
                 check_binding()
@@ -535,17 +431,7 @@ def submit(task):
                     _fail("SUBMISSION_UNKNOWN", "Intent persistence is uncertain. Never treat a storage failure as permission to generate again.", 5)
             # No lock across HTTP. Other processes are excluded by the permanent intent.
             try:
-                url = cfg["wan"]["inference_base_url"].rstrip("/") + "/services/aigc/video-generation/video-synthesis"
-                _url(url, {urlsplit(cfg["wan"]["inference_base_url"]).hostname},
-                     path=pair["base_path"] + "/services/aigc/video-generation/video-synthesis")
-                body = _json(client.post(url, json=wire, timeout=120, headers={
-                    "Authorization": "Bearer " + key, "X-DashScope-Async": "enable",
-                    "X-DashScope-OssResourceResolve": "enable"}), "SUBMISSION_UNKNOWN")
-                if _contains_key(body, key):
-                    _fail("SUBMISSION_UNKNOWN", "Credential reflection in the provider response was rejected.", 5)
-                provider = body.get("output", {}).get("task_id")
-                if not _provider_id(provider):
-                    _fail("SUBMISSION_UNKNOWN", "No verifiable task ID returned; do not resubmit.", 5)
+                provider = submit_video(client, cfg, pair, wire, key)
                 submission.update(status="SUBMITTED", provider_task_id=provider)
                 with locked(task):
                     _write(task, "submission.json", submission)
@@ -564,8 +450,6 @@ def submit(task):
         _fail("UPLOAD_FAILED", "Upload did not complete. Retry uploads only; no inference retry is permitted.", 4)
 
 
-import tempfile
-from urllib.parse import urljoin
 
 def _phase(task, phase, provider_status=None):
     from video_object_edit.storage.state import locked
@@ -594,46 +478,11 @@ USAGE_FIELDS = {"video_count", "duration", "input_video_duration", "output_video
 
 
 def _query(client, submission, key, *, timeout=60, deadline=None):
-    _trusted_submission(submission)
+    pair = _trusted_submission(submission)
     if _now() >= _date(submission["created_at"]) + dt.timedelta(hours=24):
         _unavailable(None, "Provider task 24-hour lifetime elapsed.")
-    wan = submission["wan"]
-    base = wan["inference_base_url"].rstrip("/")
-    provider = submission["provider_task_id"]
-    if not _provider_id(provider):
-        _fail("SUBMISSION_UNKNOWN", "Only a verified frozen provider task may be queried.", 5)
-    url = base + "/tasks/" + provider
-    _url(url, {urlsplit(base).hostname}, path=submission["network"]["base_path"] + "/tasks/" + provider)
-    deadline = _monotonic() + timeout if deadline is None else deadline
-    content = bytearray()
-    with client.stream("GET", url, headers={"Authorization": "Bearer " + key,
-                       "Accept-Encoding": "identity"}, timeout=_remaining(deadline, timeout)) as response:
-        _remaining(deadline)
-        if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
-            _fail("QUERY_FAILED", "Provider query was unsuccessful or compressed.", 4)
-        declared = response.headers.get("content-length")
-        if declared is not None and not 0 < int(declared) <= 1024 * 1024:
-            _fail("QUERY_FAILED", "Provider response was oversized or empty.", 4)
-        chunks = iter(response.iter_bytes())
-        while True:
-            response.request.extensions.setdefault("timeout", {})["read"] = _remaining(deadline, timeout)
-            try:
-                chunk = next(chunks)
-            except StopIteration:
-                break
-            _remaining(deadline)
-            if len(content) + len(chunk) > 1024 * 1024:
-                _fail("QUERY_FAILED", "Provider response was oversized.", 4)
-            content.extend(chunk)
-    body = json.loads(content)
-    if not isinstance(body, dict):
-        _fail("QUERY_FAILED", "Provider response is not a JSON object.", 4)
-    if _contains_key(body, key):
-        _fail("QUERY_FAILED", "Credential reflection in the provider response was rejected.", 4)
-    output = body.get("output", {})
-    if output.get("task_id") != provider or output.get("task_status") not in PROVIDER_STATUSES:
-        _fail("QUERY_FAILED", "Query response does not match the frozen task.", 4)
-    return body
+    return query_task(client, submission['wan'], pair, submission['provider_task_id'], key,
+                      timeout=timeout, deadline=deadline)
 
 
 def _result(task, submission, body):
@@ -766,17 +615,6 @@ def _existing_raw(task, batch):
     return asset
 
 
-class _ObservationTimeout(Exception):
-    """End only this observation window, not the provider task or batch."""
-
-
-def _remaining(deadline, maximum=60):
-    remaining = deadline - _monotonic()
-    if remaining <= 0:
-        raise _ObservationTimeout from None
-    return min(maximum, remaining)
-
-
 def _artifact_invalid(task, batch, message):
     # The provider served a definitive but invalid artifact: stop the batch, never refetch it.
     _batch_change(task, batch, terminal=True)
@@ -798,61 +636,29 @@ def _download(client, task, submission, key, url, batch, deadline):
         _batch_change(task, batch, attempt=True)  # Persist before every HTTP hop, including redirects.
         temporary = None
         try:
-            client.cookies.clear()
-            with client.stream("GET", url, timeout=_remaining(deadline, 180)) as response:
-                _remaining(deadline)
-                if response.status_code in {301, 302, 303, 307, 308}:
-                    url = urljoin(url, response.headers.get("location", ""))
-                    continue
-                if response.status_code in {401, 403, 404, 410}:
-                    if batch["refreshes"] < 1:
-                        _batch_change(task, batch, refresh=True)
-                        body = _query(client, submission, key, timeout=_remaining(deadline), deadline=deadline)
-                        _remaining(deadline)
-                        _result(task, submission, body)
-                        url = body["output"].get("video_url", "")
-                    continue
-                if response.status_code != 200:
-                    continue
-                if (response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "video/mp4"
-                    or response.headers.get("content-encoding", "identity").lower() != "identity"):
-                    continue
-                declared = response.headers.get("content-length")
-                if declared is not None:
-                    # Bound conversion to significant ASCII digits; leading zeros are legal.
-                    digits = declared.lstrip("0")
-                    declared = (int(digits) if len(digits) <= len(str(DOWNLOAD_MAX_BYTES))
-                                and re.fullmatch(r"[0-9]+", digits) else 0)
-                    if not 0 < declared <= DOWNLOAD_MAX_BYTES:
-                        _artifact_invalid(task, batch, "Invalid download Content-Length.")
-                fd, name = tempfile.mkstemp(prefix=".wan-", suffix=".mp4", dir=parent)
-                temporary = Path(name)
-                size = 0
-                with os.fdopen(fd, "wb") as stream:
-                    chunks = iter(response.iter_bytes())
-                    while True:
-                        # httpcore reads the public request timeout extension on each
-                        # receive. Tighten it before every streamed network chunk.
-                        remaining = _remaining(deadline, 180)
-                        response.request.extensions.setdefault("timeout", {})["read"] = remaining
-                        try:
-                            chunk = next(chunks)
-                        except StopIteration:
-                            break
-                        _remaining(deadline)
-                        size += len(chunk)
-                        if size > DOWNLOAD_MAX_BYTES:
-                            _artifact_invalid(task, batch, "Downloaded media exceeds the plugin size limit.")
-                        stream.write(chunk)
-                    if size == 0 or (declared is not None and size != declared):
-                        _artifact_invalid(task, batch, "Incomplete downloaded media.")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                _remaining(deadline)
-                return _publish_download(task, temporary, batch)
+            hop = download_hop(client, url, set(submission['network']['download_hosts']) &
+                               set(trusted['download_hosts']), parent, deadline, DOWNLOAD_MAX_BYTES)
+            if hop['status'] in {301, 302, 303, 307, 308}:
+                url = hop['url']
+                continue
+            if hop['status'] in {401, 403, 404, 410}:
+                if batch['refreshes'] < 1:
+                    _batch_change(task, batch, refresh=True)
+                    body = _query(client, submission, key, timeout=_remaining(deadline), deadline=deadline)
+                    _remaining(deadline)
+                    _result(task, submission, body)
+                    url = body['output'].get('video_url', '')
+                continue
+            if hop['status'] != 200:
+                continue
+            temporary = hop['temporary']
+            return _publish_download(task, temporary, batch)
         except _ObservationTimeout:
             raise
         except Exception as error:
+            from video_object_edit.contracts import VideoEditError
+            if isinstance(error, VideoEditError) and error.code == 'DOWNLOAD_INVALID':
+                _artifact_invalid(task, batch, 'Invalid or incomplete downloaded media.')
             # No raw exception text/URL/authentication field enters persistent data.
             if _path(task, "generated/raw.mp4").exists():
                 _unavailable(batch["batch_id"], "Raw was published but indexing failed; resume this batch locally without another download.")

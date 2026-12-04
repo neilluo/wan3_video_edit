@@ -8,7 +8,7 @@
 
 所有路径用真实绝对路径，参数以数组传给子进程，不把原话和素材路径拼进 Shell 命令。stdout 返回单个结构化 JSON；退出码或 status 成功都不是视觉验收。
 
-生成配置只含 `schema_version`、`wan`、`audio` 与公开的非秘密引用/版本字段（`credential_ref`、`capability_version`）。API key 只通过配置声明的环境变量引用，不进聊天、源码、argv 或分享包。能力目录只有 `config/model-capabilities.json`。
+生成配置只含 `schema_version`、`wan`、`audio` 与公开的非秘密引用/版本字段（`credential_ref`、`capability_version`）。API key 只通过配置声明的环境变量引用，不进聊天、源码、argv 或分享包。Wan 能力目录只有 `config/model-capabilities.json`。聊天另用项目 `.video-edit/llm.toml` 与作业 `llm-config.json`，配置冻结由业务入口负责；doctor、prepare、plan-check 与旧生成恢复不预检聊天凭据，详见 [百炼分析配置](runtime.md#百炼分析配置与只读恢复)。
 
 ## 命令
 
@@ -50,11 +50,13 @@ FrameID 是工作素材 SHA256 加真实 PTS，静态参考图没有视频时间
 
 编辑理解只输出语义合同，不写最终 Prompt。程序从合同确定性渲染编辑简述与中文 Prompt，再对照实际附图帧冻结成 Plan；`plan-check` 校验结构与引用一致性，不证明物体身份正确。
 
+`prepare` 的 `plan.context.json.target_description` 沿用旧键名保存完整 `--target` 原话，不是 EditContract 中的已识别目标。`target_reason=QODER_PLAN_REQUIRED` 及 unresolved 中的“Qoder 必须阅读真实帧并编写 Plan”是保留的兼容提示，不表示当前依赖 qodercli，也不表示宿主手写 Plan；实际由编辑理解产出合同、程序编译 Plan。原上下文与持久化字段不重写。
+
 ## 冻结与提交
 
 `freeze-request` 用 `contracts.validate_frozen_plan(plan)` 只读核验已冻结 Plan（不合法转 `PLAN_INVALID`），Prompt 逐字取 `plan['prompt']`，不重跑理解、不另编译、不改写。旧 `video-edit/2.1` 通过旧冻结 schema 只读兼容，不走普通 `validate('Plan', ...)` 按现行 2.2 合同重新编译；原件 / 工作素材绑定、参考图绑定与时长校验保持不变。
 
-request-binding.json 绑定素材、Plan、配置与能力目录，键为 `assets`、`plan`、`config`、`capabilities_hash`、`request_hash`。配置快照保留 `capability_version` 与 `credential_ref`。逻辑请求使用本地资产引用，实际上传后的对象存储引用只在内存中替换。
+request-binding.json 绑定素材、Plan、配置与能力目录，键为 `assets`、`plan`、`config`、`capabilities_hash`、`request_hash`。配置快照保留 `capability_version` 与 `credential_ref`。逻辑请求使用本地资产引用，实际上传后的对象存储引用只在内存中替换。`adapters/wan.py` 保留冻结、永久提交意图及对账，实际上传策略/OSS、视频 POST、查询与下载由 `adapters/bailian_video.py` 承担，不使用聊天 SDK 或聊天重试。
 
 `submit` 按同一冻结请求重新校验，不一致为 `REQUEST_CHANGED`；任务的 `generation-config.json` 必须匹配同一快照。配置预检仅校验来源、字段、端点/能力和凭据，合法时新的 `ConfigReadiness` 返回 `status=READY`、`reason_code=null`。用户已取消 27 元预算限制，冻结、上传和提交不以任何金额、预算授权或执行证据为门槛，不新增费用审批或计费限制。
 

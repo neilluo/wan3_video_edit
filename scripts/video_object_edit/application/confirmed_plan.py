@@ -120,6 +120,9 @@ class ConfirmedPlan:
         if (not isinstance(binding['user_answers'], list) or type(binding['used_followup']) is not bool
                 or not isinstance(binding['model_identity'], dict) or not binding['model_identity']):
             _fail()
+        from video_object_edit.adapters.model_identity import verify_model_identity
+        model_identity = binding['model_identity']
+        verify_model_identity(model_identity, model_identity.get('requested_model', model_identity.get('configured_model')))
         for answer in binding['user_answers']:
             if (not isinstance(answer, dict)
                     or set(answer) != {'question', 'option_id', 'label', 'description'}
@@ -273,8 +276,15 @@ def load_confirmed_analysis(project: Path, analysis_id: str) -> ConfirmedPlan:
             'plan': plan, 'source_binding': binding, 'provenance_hashes': hashes})
         if binding['planning_identity_hash'] != state.fingerprint(identity):
             _fail()
-        from video_object_edit.adapters.pipeline_vision import verify_model_identity
+        from video_object_edit.adapters.model_identity import verify_model_identity, MODEL_VERIFICATION_VERSION
         verify_model_identity(binding['model_identity'], identity['model'])
+        if binding['model_identity'].get('verification') == MODEL_VERIFICATION_VERSION:
+            from video_object_edit.engine.configuration import llm_config_from_dict
+            config = llm_config_from_dict(bound(job.root / 'llm-config.json', 'llm-config.json'), job.project)
+            if identity.get('config_fingerprint') != config['fingerprint']:
+                _fail('ARTIFACT_MISMATCH')
+            verify_model_identity(binding['model_identity'], config['snapshot']['model'],
+                                  config_fingerprint=config['fingerprint'])
         if binding['image_sha256'] not in cp['artifacts'].values():
             _fail('ARTIFACT_MISMATCH')
         followup = _read(task / 'v2' / 'planning-followup.json')

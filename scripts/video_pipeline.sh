@@ -15,11 +15,11 @@ if [ "${1-}" = --project ]; then
     shift 2
 fi
 case "${1-}" in
-    analyze|resume) action=$1; shift ;;
-    *) stop MODE_MISMATCH '只支持 analyze 或 resume，--project 须放在操作之前。' ;;
+    run|analyze|resume|generate|status|prompt-tests) action=$1; shift ;;
+    *) stop MODE_MISMATCH '请使用 run、analyze、resume、generate、status 或 prompt-tests；--project 须放在操作之前。' ;;
 esac
 project=$(CDPATH= cd -P -- "$project" 2>/dev/null && pwd -P) ||
     stop PROJECT_NOT_FOUND '工作根不存在；请提供已配置的工作根。'
 python="$project/.video-edit/.venv/bin/python"
 [ -x "$python" ] || stop DEPENDENCY_UNAVAILABLE '缺少工作根的锁定 Python 环境。'
-exec "$python" -B "$skill_root/scripts/video_pipeline.py" --prompt-preview "$action" "$@" --project "$project"
+exec "$python" -B "$skill_root/scripts/video_pipeline.py" "$action" "$@" --project "$project"

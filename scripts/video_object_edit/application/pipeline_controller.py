@@ -77,6 +77,15 @@ class PipelineController:
             return validate_frozen_plan(frozen, manifest=manifest)
         if isinstance(frozen, dict):
             self.store.require_bound(self.task / 'plan.json')
+            from video_object_edit.adapters.model_identity import MODEL_VERIFICATION_VERSION
+            context_path = self.task / 'v2' / 'planning-context.json'
+            context = _read(context_path, {})
+            if context.get('model_verification') == MODEL_VERIFICATION_VERSION:
+                from video_object_edit.stages.understanding_stage import _planning_identity
+                service = EditUnderstandingService(self.store, self.task_engine, self.decisions, self.journal)
+                self.store.require_bound(context_path)
+                if context != _planning_identity(service._llm_config()):
+                    _fail('PLANNING_CACHE_MISMATCH')
             return validate_frozen_plan(frozen, manifest=manifest)
         understanding = EditUnderstandingService(
             self.store, self.task_engine, self.decisions, self.journal,

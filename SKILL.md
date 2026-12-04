@@ -5,24 +5,43 @@ description: 用户提供原视频、参考图和目标描述，要求替换可�
 
 # video-object-edit-v2
 
-## 日常入口：只到 Prompt
+## 日常入口：默认全流程
 
-**原视频、参考图和完整原话已明确时，加载本 Skill 后的首个工具调用就是下面的脚本。** 直接使用宿主提供的附件路径；相对路径以命令的当前目录为准，若素材在用户指定的其他目录，传入绝对路径。不知道用户指的是哪个文件就一次问清；不列目录找候选、不读参考图、不查记忆或历史作业，也不查工作根、Key、配置或运行 `--help` 预检。参数须独立引用，不把原话拼成 Shell 代码：
+**原视频、参考图和完整编辑原话已明确时，加载本 Skill 后的首个工具调用就是统一脚本。** 直接使用宿主提供的附件路径；普通相对路径以命令的当前目录为准，含 `.`、`..` 路径组件或符号链接的输入仍拒绝，其他目录素材传规范绝对路径。不知道用户指的是哪个文件就一次问清；不列目录找候选、不读参考图、不查记忆或历史作业，也不查工作根、Key、配置或运行 `--help` 预检。参数须独立引用，不把原话拼成 Shell 代码。
+
+默认将明确的视频编辑执行请求按全流程处理，调用前告知会上传素材并生成视频；不另加一次生成确认。只有用户明确只看 Prompt、先验证到 Prompt 或不要生成视频时，才使用 `analyze`。两种模式都必须由真人回答真实编辑歧义，不代选。
 
 ```bash
-sh "<已安装Skill目录>/scripts/prompt_preview.sh" [--project "<工作根>"] \
+# 默认全流程；回答真实歧义后自动继续到生成和交付。
+sh "<已安装Skill目录>/scripts/video_pipeline.sh" [--project "<工作根>"] \
+  run --source "<原视频>" --product "<参考图>" --target "<完整原话>" \
+  [--request-ref "<本次作业标识>"]
+
+# 仅在用户明确要求只看 Prompt 或不生成时使用。
+sh "<已安装Skill目录>/scripts/video_pipeline.sh" [--project "<工作根>"] \
   analyze --source "<原视频>" --product "<参考图>" --target "<完整原话>" \
-  [--request-ref "<本次新分析标识>"]
+  [--request-ref "<本次分析标识>"]
 ```
 
-未提供标识时由入口分配；无论哪种方式，后续只使用回执中的标识。从本次命令的单个 JSON 回执直接交接，不另读日志或查源码：
+未提供标识时由普通 CLI 按输入派生；后续只使用回执中的 `project` 和 `request_ref`，不使用底层 `task_id` 代替。从本次命令的单个 JSON 回执直接交接，不另读日志或查源码：
 
-- `NEEDS_USER_CHOICE`：展示 `image_path`（若有）、`question` 和原样选项；用户作答后只执行 `sh "<已安装Skill目录>/scripts/prompt_preview.sh" --project "<回执project>" resume --request-ref "<回执request_ref>" --choice "<用户选择的选项ID>"`。保留原标识，不自行代答。
-- `PLANNED`：直接交付 `edit_brief` 和 `prompt_draft` 原文并结束本轮。以后明确授权生成时，`generate --analysis-id` 只用这一回执的 `request_ref`。
-- `CANCELLED`：告知用户已取消，直接结束，不作为工具故障重试。
-- `REJECTED`、`STOPPED` 或调用失败：返回实际原因，不猜目录、不换身份重跑。只有明确恢复旧任务时才使用该原分析 `request_ref`。
+- `NEEDS_USER_CHOICE`：展示 `image_path`（若有）、`question` 和原样选项。用户作答后立即执行 `sh "<已安装Skill目录>/scripts/video_pipeline.sh" --project "<回执project>" resume --request-ref "<回执request_ref>" --choice "<用户选择的选项ID>"`，不是只回复“已确认”便结束。恢复沿原冻结模式：全流程继续到交付，只看 Prompt 继续到 Prompt；遇到新真实问题再问。
+- `PLANNED`：只看 Prompt 的正常停点，交付 `edit_brief` 和 `prompt_draft` 原文并结束；不因模式默认值改变而提交旧分析。用户后来明确说“生成视频吧”时，直接执行下面的 `generate`，不先试预览命令、不重新理解或编译。
+- `DELIVERED`：交付实际视频路径、技术状态和验收状态；不把技术交付当作视觉验收。
+- `CANCELLED`：告知已取消，不作为工具故障重试；取消不撤销已完成的百炼调用或已提交的云端任务。
+- `REJECTED`、`STOPPED` 或调用失败：返回实际原因，不换身份重跑；未知提交只沿原生成标识对账。后台进程启动只称“已启动”，有真实供应商回执才称“已提交”，结束通知后读取实际回执并交付。
 
-脚本解析安装软链接；工作根未提供时使用真实 Skill 根的兄弟目录 `.video-object-edit-v2-work`，只使用该工作根 `.video-edit/.venv/bin/python`。缺环境时停止，不自动安装或借用其他解释器。不检查 Wan 配置或密钥，不加载全局 Shell 文件，不上传、不生成。
+```bash
+# 用户已查看 Prompt，并明确授权生成。
+sh "<已安装Skill目录>/scripts/video_pipeline.sh" --project "<回执project>" \
+  generate --analysis-id "<分析回执request_ref>"
+
+# 已启动生成的恢复；仅用生成回执的标识，不重复创建。
+sh "<已安装Skill目录>/scripts/video_pipeline.sh" --project "<生成回执project>" \
+  resume --request-ref "<生成回执request_ref>"
+```
+
+脚本解析安装软链接；工作根未提供时使用真实 Skill 根的兄弟目录 `.video-object-edit-v2-work`，只使用其 `.video-edit/.venv/bin/python`。缺环境时停止，不自动安装或借用解释器。全流程和显式生成由既有生成路径预检、绑定配置并执行；只看 Prompt 不检查 Wan 配置或凭据、不上传或生成。百炼本地凭据缺失时，CLI 最多用已验证的登录 Shell 重新执行同一 Python 入口一次，继承环境，不提取或打印 Key、不改全局配置。意图、理解仍向百炼发送原话及证据 PNG，产生模型用量。
 
 ## 按需查阅
 
@@ -36,7 +55,7 @@ sh "<已安装Skill目录>/scripts/prompt_preview.sh" [--project "<工作根>"] 
 
 - `until=intent`：返回意图分类结果，`phase=INTENT_ACCEPTED`。
 - `until=understanding`：返回编辑合同，`phase=UNDERSTOOD`，`prompt_draft=null`。不暗调用编译器。
-- `until=prompt`：返回编辑简述和中文 Prompt，`phase=PLANNED`。不上传、不提交、不生成视频。
+- `until=prompt`：返回编辑简述和中文 Prompt，`phase=PLANNED`。不向 Wan 上传素材、不提交、不生成视频。
 
 `completed=true` 只表示到达指定阶段，不等于客户验收。验收始终为 `PENDING`。
 
@@ -50,7 +69,7 @@ sh "<已安装Skill目录>/scripts/prompt_preview.sh" [--project "<工作根>"] 
 
 ## 待答与继续
 
-当编辑理解需要客户澄清时，返回 `NEEDS_USER_CHOICE`，包含问题原文、选项列表和证据图路径。预览脚本将待答作为正常回执（退出码 0），直接 CLI 保持退出码 3。此时：
+当编辑理解需要客户澄清时，返回 `NEEDS_USER_CHOICE`，包含问题原文、选项列表和证据图路径。`run`、`analyze`、`resume` 将待答作为正常回执（退出码 0），不是执行失败；三组 `prompt-tests` 总报告有待答时退出 3，全部停止或失败时退出 2。此时：
 
 - 不带 `--choice` 的 `resume` 只重新展示问题，不调模型。
 - 带 `--choice <选项id>` 的 `resume` 提交回答，在同一证据上做一次受约束理解。
@@ -58,7 +77,7 @@ sh "<已安装Skill目录>/scripts/prompt_preview.sh" [--project "<工作根>"] 
 
 ## 生成：复用已查看的 Prompt
 
-`generate --analysis-id` 是明确的生成授权。它复用分析作业已发布的 Plan 和中文 Prompt，不调用 IntentClassifier、EditUnderstandingService 或 PromptCompilationStage。
+统一入口的 `generate --analysis-id` 承接用户查看 Prompt 后的明确生成授权。它复用分析作业已发布的 Plan 和中文 Prompt，不调用 IntentClassifier、EditUnderstandingService 或 PromptCompilationStage。默认全流程的 `run` 已包含生成要求，回答编辑问题后无需再调用 `generate`。
 
 - 分析作业必须已到 `PLANNED` 阶段（有已查看的 Prompt）。未到 Prompt 阶段返回 `PROMPT_REQUIRED`。
 - 分析作业保持 `PLAN_ONLY` 不可变。`generate` 创建新的关联 `GENERATE` 作业，绑定分析 ID、Plan/Prompt hash、素材 hash 和生成配置。
@@ -80,11 +99,15 @@ sh "<已安装Skill目录>/scripts/prompt_preview.sh" [--project "<工作根>"] 
 - `UNCLEAR`：确实无法判断是否在要求修改已有视频时停下来问客户（`choice_kind=INTENT_UNCLEAR`，选项 `edit` / `cancel`），用 `resume --choice edit|cancel` 回答；无素材时先确认，客户确认后再带素材运行。
 - 分类服务、协议或模型核验失败是技术失败，不能冒充 `NOT_VIDEO_EDIT` 或 `UNCLEAR`，也不默认放行。
 
+## 百炼环境与历史恢复
+
+新分析须预先由调用方配置外部项目 `.video-edit/llm.toml`（`config/llm.example.toml` 为非秘密模板，空间/区域须显式填写），凭据仅注入运行环境。配置、本地依赖与凭据可用 `precheck-model --project` 只读核对：不联网、不建作业，仅报告凭据存在性，不输出或持久化 Key 值，缺文件/依赖/凭据只报告缺项。首次在线调用前冻结配置和调用参数，续跑不改模型或参数、不切供应商、不回退 qodercli。历史已完成理解/Plan/Prompt及提交记录只读，无新 LLM 配置/Key/SDK 要求；旧作业还需 Qoder 推理时停止并提示新建分析，待答展示/取消不调用模型。详见 [配置与恢复](references/runtime.md#百炼分析配置与只读恢复)。Qwen4 的严格结构化输出已在当前北京业务空间实际调用验证；视觉语义与成片效果仍需分别验收，文档一致性或离线诊断不替代业务验收。
+
 ## 规划链路
 
-1. 意图识别：纯文本，DeepSeek-Flash，thinking disabled。
+1. 意图识别：纯文本，百炼 qwen4-max，thinking disabled。
 2. 本地准备：保存原件，登记兼容工作素材的哈希与已校验 metadata，保留源完整真实 PTS 索引，只先登记完整参考图帧，不预抽源 PNG。
-3. 编辑理解：全量解码统计 RGB 分组；≤6 个 distinct RGB 组可用代表帧，其余按数值视觉变化段选择代表帧及变化峰，简单源通常 7 张、复杂源最多 16 张源帧，加完整参考图组成一张 PNG。Qwen4-Max 同时看完整原话、源帧、参考图和实际已确认答案，关闭推理，输出中文编辑合同或具体澄清问题。没有额外源观察、独立审核或内部纠错模型节点；规划身份为 `grounded-edit-contract/37`。数值分段不是硬镜头锁，也不等于逐帧语义穷举。
+3. 编辑理解：全量解码统计 RGB 分组；≤6 个 distinct RGB 组可用代表帧，其余按数值视觉变化段选择代表帧及变化峰，简单源通常 7 张、复杂源最多 16 张源帧，加完整参考图组成一张 PNG。百炼 qwen4-max 同时看完整原话、源帧、参考图和实际已确认答案，关闭推理，输出中文编辑合同或具体澄清问题。没有额外源观察、独立审核或内部纠错模型节点；规划身份为 `grounded-edit-contract/37`。数值分段不是硬镜头锁，也不等于逐帧语义穷举。
 4. 泛称替换未确定外观/构型或操作许可时，先问具体互斥业务问题；客户可按可见特征选择编辑范围，不认证隐藏物理身份。已选范围不重复问，非目标保持，许可不扩散到未改变的静态持握阶段。仅执行所选范围所必需的缺失像素触发一次补证；原证据保留，补证后最多 17 张源帧，另加参考图。客户回答后在同一证据上按冻结答案前缀做受约束理解：已选答案的许可正文完整进入 allowed_changes，后继理解只细化实施，不重新概括已确认定义，也不以保护要求撤销答案。
 5. READY 后严格校验合同、帧引用、最后已应用答案 ID 和输入绑定，再保存理解结果。结构校验不等于语义保证；测试与成片验收另行核对，不自动再调用审核模型。旧未完成规划不能混用新指令身份，已有冻结计划不重写。
 6. 程序从合同确定性渲染编辑简述并编译中文 Prompt：`source_state` 仅供核对，`target_state` 写替换后的状态与动作，`allowed_changes` 限定保护例外；不把旧外观与旧操作故事写回生成目标。新 Plan 使用 `video-edit/2.2`，旧 `video-edit/2.1` 只读冻结兼容，不重编。无补问或补证时通常共 2 次模型调用（意图 + 编辑理解），不构成逐帧效果保证。
@@ -93,7 +116,7 @@ sh "<已安装Skill目录>/scripts/prompt_preview.sh" [--project "<工作根>"] 
 
 - 目标或范围有多个合理解释：`EDIT_CHOICE`（`reason_code=TARGET_AMBIGUOUS`）。question 用模型原文，选项是程序编号的 `option_1..option_k`（2–4 个互斥业务选项，用可见特征和位置描述）加「取消」。只能选择一个选项 ID；可选择明确列出的组合选项，不支持多个 ID 或隐式全选。
 - 编辑理解自报 READY，但当前候选尚未核对执行冻结答案、枚举出的同类实体 ≥2、原话未唯一指明时，程序不接受该结论，自动生成同类实体问题。恢复时先重放该决策，再用同一证据和截至当前问题的冻结答案前缀受约束理解；只有当前 `applied` 核对通过，才不重复问同一选择，不因答案非空跳过原问题。冻结、编号与回答规则同上，构造详见 runtime.md。
-- 技术失败：`PLANNING_FAILED`，只有「重新分析」和「取消」，同一作业最多 3 轮。
+- 既有可恢复技术失败：`PLANNING_FAILED`，只有「重新分析」和「取消」，同一作业最多 3 轮。百炼严格响应、身份、配置、答案或冻结绑定失败直接硬停，不追加修正/规整调用。
 - 返回 question、options（id/label/description）、image_path（模型看过的证据图）、request_ref、task_id、original_prompt、prompt_log。问题冻结在任务 `v2/pending-choice-<n>.json`，回答冻结在 `v2/user-choice-<n>.json`，都绑定 checkpoint 哈希。
 - 每个规划轮次最多 2 个 `EDIT_CHOICE` 问题（含程序生成的），第 3 次仍不明确以 `TARGET_UNRESOLVED` 停止；重新分析后提问计数随轮次重来。
 
@@ -102,12 +125,13 @@ sh "<已安装Skill目录>/scripts/prompt_preview.sh" [--project "<工作根>"] 
 ## 证据不足与技术失败
 
 - 关键画面看不清、且再看一个时间点或局部就能解决时模型请求补证，整个作业最多一次。补证后仍看不清、请求的画面与已附相同、或额度已用：`EVIDENCE_INSUFFICIENT` 硬停，details 带 `evidence_reason`（`NO_PROGRESS`/`FOLLOWUP_USED`/`STILL_UNCLEAR`）与模型给出的 `missing_evidence` 中文说明。
-- 技术失败（调用超时、协议或模型核验失败、输出不合法、客户选择未被执行）转 `PLANNING_FAILED` 提问，只有重新分析/取消，最多 3 轮；重新分析后提问计数重来，补证额度不重置。
+- 百炼严格响应或身份失败（拒答、工具调用、截断、重复键、非有限值、额外正文）、非法理解输出及答案未执行直接 `STOPPED` 硬停，不生成 `PLANNING_FAILED` 或 pending 问题，不追加规整调用。已有冻结事实仍保留，不能重算覆盖。
+- 理解阶段的总时限超时 `VISION_TIMEOUT` 及其他未列入硬停集合的可恢复技术异常，仍走既有 `PLANNING_FAILED` 重新分析/取消，最多 3 轮；提问计数按原轮次规则，补证额度不重置。意图/测试调用失败直接返回失败，不借此自动重试。
 - 素材、缓存或冻结文件被改动、模型身份不符、授权与凭据问题都是硬错误，直接停止，不变成提问。
 
 ## 只看 Prompt 与生成
 
-`analyze --until prompt` 或 `run --plan-only` 成功返回 `phase=PLANNED`、`mode=PLAN_ONLY`、`edit_brief`（中文编辑简述）、`prompt_draft`（中文 Wan3 Prompt 草稿）、`user_answers`、`planning_calls`、`video=null`、`acceptance=PENDING`，退出码 0。全程不检查生成配置与密钥，不冻结请求、不上传、不提交、不生成视频。把 edit_brief 与 prompt_draft 原文交给用户，不要只回退出码或文件路径。
+`analyze --until prompt` 或 `run --plan-only` 成功返回 `phase=PLANNED`、`mode=PLAN_ONLY`、`edit_brief`（中文编辑简述）、`prompt_draft`（中文 Wan3 Prompt 草稿）、`user_answers`、`planning_calls`、`video=null`、`acceptance=PENDING`，退出码 0。全程不检查 Wan 生成配置与密钥，不冻结请求、不向 Wan 上传素材、不提交、不生成视频；百炼调用仍有文字/证据图外发与模型用量。把 edit_brief 与 prompt_draft 原文交给用户，不要只回退出码或文件路径。
 
 生成入口的配置预检仅校验配置来源、字段、端点、能力和同一快照的凭据存在性，通过后才绑定生成作业并准备素材。后续 `config-check --validated-config`、任务快照和冻结请求消费同一配置，不重新按项目路径选择。已有供应商提交只使用冻结配置等待/下载，不读取项目新配置。`SUBMISSION_UNKNOWN` 保留原意图，只能用原标识对账，不自动重发、不换账号或模型。
 

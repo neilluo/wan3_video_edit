@@ -40,7 +40,7 @@
 
 - 通过 `video_pipeline.py prompt-tests --project <私有工作根> --cases <外部测试清单>` 运行；共享模板是 `config/prompt-tests.example.json`。清单使用 `prompt-tests/3`，恰好三例，唯一 `id` 为 `shoebox/perfume/pot`；每例只接受 `id/source/product/target` 四字段，不提供旧确认摘要，也不将历史答案拼入初始请求。素材和原始 target 由调用方提供，相对素材路径以清单所在目录解析，CLI 不猜文件名或私人路径。发布包不含客户素材、私人清单、Prompt 日志或运行报告。
 - 外部清单仍须为不超过 2 MiB 的普通 JSON 文件，非阻塞读取并拒绝符号链接、FIFO 和设备。三组可并行；每轮使用新的运行标识与分析作业，报告 create-only，不迁移或覆写旧记录。引擎仍仅允许离线 doctor、PLAN_ONLY prepare 与本地分析，禁止生成配置/凭据预检、Wan 上传、冻结、提交和等待。
-- 模型测试角色仍为 Qwen4-Max，`source=TEST_RESPONDER`。仅依据当前原请求、证据、原问题与原选项推荐：有唯一显式推荐时优先采用；无标记时形成本轮唯一模型推荐。不得按编号、商品类别、旧答案或隐藏期望选择。沿同一作业的原 choice 流程恢复，不反复询问真人；所选原选项才进入理解，`reason` 只供报告，不补分支或收窄、扩张许可。
+- 模型测试角色为 `TEST_RESPONDER`，与意图、理解共享本作业冻结的百炼配置，当前模型为 `qwen4-max`，`source=TEST_RESPONDER`。仅依据当前原请求、证据、原问题与原选项推荐：有唯一显式推荐时优先采用；无标记时形成本轮唯一模型推荐。不得按编号、商品类别、旧答案或隐藏期望选择。沿同一作业的原 choice 流程恢复，不反复询问真人；所选原选项才进入理解，`reason` 只供报告，不补分支或收窄、扩张许可。
 - 模型推荐输出为 `option_id`（当前原选项 ID 或 null）、`reason`、`recommendation_source`；来源为 `CURRENT_OPTION_MARKER`、`CURRENT_MODEL_RECOMMENDATION` 或 `NO_UNIQUE_RECOMMENDATION`。无法唯一推荐时 ID 为 null，保留待答并记录未完成，不自动 cancel；实际唯一推荐为原 cancel 时可按原取消流程执行。
 - 技术 retry/cancel 仍只处理技术恢复，来源记为 `TECHNICAL_RECOVERY`；意图 edit 仅依据当前编辑请求，来源记为 `CURRENT_EDIT_REQUEST`。二者不是模型业务推荐，不替代语义选择。原轮次、问题与补证额度不增；无进展、缺素材或依赖缺失记录失败，不借环境、新身份或新许可绕过冻结约束。真实生产新歧义仍由客户确认，测试作答不冒充真人历史、生产自动确认或生成授权。
 - 报告至少包含初始原请求、source/product 哈希、作业标识、停点、编辑简述、Prompt、实际模型调用与来源日志、完整测试作答（原问题/选项、所选 ID 或 null、reason、source、recommendation_source）、恢复阶段、失败或待答原因以及无 Wan 提交证据。报告留在私有工作根。技术到 Prompt、独立语义通过和成片验收分别记录；报告写完或 PLANNED 不证明后两者通过。

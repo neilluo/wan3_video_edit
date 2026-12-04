@@ -1,6 +1,6 @@
 # 架构与接手地图
 
-本项目是源码运行的本地 CLI Skill。主链是看清对象、确认要求、编译中文 Prompt，再按明确指令生成与交付；没有 Web 服务、数据库或通用 Agent 框架。
+本项目是源码运行的本地 CLI Skill。编辑请求默认经看清对象、确认要求、编译中文 Prompt、生成到交付；只有明确只看 Prompt / 不生成时停在 Prompt。没有 Web 服务、数据库或通用 Agent 框架。
 开发与目录规范从 [根 AGENTS](../../AGENTS.md) 和 [源码 AGENTS](../../scripts/AGENTS.md) 按需加载，不在这里重复。
 
 ## 从哪里开始
@@ -18,7 +18,7 @@
 
 | 要做的改动 | 按顺序阅读 | 何时足够开始 |
 |---|---|---|
-| 参考图理解 / Prompt 语义 | [节点约定](../../references/agent-prompts.md) → [pipeline_vision](../../scripts/video_object_edit/adapters/pipeline_vision.py) 的指令 → [understanding_stage](../../scripts/video_object_edit/stages/understanding_stage.py) 的理解输入 → [contracts](../../scripts/video_object_edit/contracts.py) 的合同 / 编译 | 能区分模型指令、合同和纯渲染；只有发布绑定受影响才继续读 controller，不先读 Wan 与全部存储 |
+| 参考图理解 / Prompt 语义 | [节点约定](../../references/agent-prompts.md) → [understanding_stage](../../scripts/video_object_edit/stages/understanding_stage.py) 的理解输入 → [contracts](../../scripts/video_object_edit/contracts.py) 的合同 / 编译 | 能区分模型指令、合同和纯渲染；只有发布绑定受影响才继续读 controller，不先读 Wan 与全部存储 |
 | 音频开关 / 交付 | [运行参考](../../references/runtime.md) 的音频语义 → [configuration](../../scripts/video_object_edit/engine/configuration.py) 的派生字段 → [delivery_stage](../../scripts/video_object_edit/stages/delivery_stage.py) 的两个分支；改供应商参数时再读 Wan.compile_request | 能说明请求端 audio、交付回执兼容、原音轨流复制与技术校验，不需要读理解流程 |
 | 已提交任务恢复 | 下文状态权威 → application.video_pipeline 的恢复 → confirmed_plan → controller 的冻结来源复核 → generation_stage → Wan 的等待 / 对账 | 能用实际记录区分已冻结未提交、已提交等待、已下载、DELIVERED 与 UNKNOWN，并明确下一步副作用；只在底层错误时继续读 engine / state |
 
@@ -26,37 +26,38 @@
 
 | 位置 | 内容 | 不负责什么 |
 |---|---|---|
-| `scripts/prompt_preview.sh` | 日常宿主入口，解析安装位置和工作根，启动只分析的 CLI | 不读生成配置，不提交或恢复生成 |
+| `scripts/video_pipeline.sh` | 薄统一路由，解析真实 Skill 根、工作根与锁定解释器，直接执行业务 CLI 的六个子命令 | 不实现业务阶段或另设模式 |
 | `scripts/video_pipeline.py` | 调用 application CLI 的正式脚本入口 | 不承载阶段或重导出内部 API |
 | `scripts/video_edit.py` | 调用 engine CLI 的正式脚本入口 | 不替代宿主业务入口授权 |
 | `scripts/video_object_edit/contracts.py` | 语义合同、Plan、错误、纯校验与 Prompt 渲染；源状态用于核对，目标状态和允许改动用于编译 | 不执行网络、存储或阶段编排 |
 | `application/` | CLI 装配、作业生命周期、固定顺序、来源快照，以及复用分析/同作业恢复的三组 Prompt-only 自主作答测试执行 | 不自行理解物体或改写已确认 Prompt |
 | `stages/` | 六个具体业务阶段 | 不发展通用可插拔 Stage 框架 |
 | `storage/` | 文件原语、作业与产物绑定、Plan 发布、冻结配置 / 修订读取、冻结问答 | 不推断语义正确或再次提交许可 |
-| `adapters/` | qodercli / 引擎子进程、Wan HTTP 与只读冻结核验 | 不替用户选择编辑对象 |
+| `adapters/` | 公开单次模型协议与只读预检、纯身份核验、百炼聊天/视频通信与 DashScope 配置规则、引擎子进程、Wan 冻结与对账 | 不替用户选择编辑对象 |
 | `media/` | 媒体探测、真实帧、证据图、音视频处理 | 不自动修复像素或重选编辑目标 |
-| `engine/` | `video_edit` 命令适配；`configuration` 统一配置；`runtime` 延迟模块加载、错误与路径边界 | 不重跑业务意图与视觉理解 |
+| `engine/` | `video_edit` 命令适配；`configuration` 安全读取、源哈希、create-only 冻结与统一配置，百炼专属规则委托 adapters/bailian；`runtime` 延迟模块加载、错误与路径边界 | 不重跑业务意图与视觉理解 |
 | `observability/` | 事件 / 耗时与安全的业务 Prompt 留痕 | 不修改历史事件或作为语义验收 |
 
 表中短目录均相对 `scripts/video_object_edit/`。代码保留常规包导入和源码调用，不要求安装本项目，也不增加 sys.path 注入或旧路径转发。
 资源目录仍为仓库 `config/`；真实运行数据在外部工作项目的 `.video-edit/`。发布配置与任务配置不是同一目录。
 
-## 三条业务入口
+## 业务入口与只读预检
 
-- `analyze`：意图 → 素材 → 理解 → Prompt，按 `--until` 累计停止。意图停点不需要素材；分析不读取生成配置，不上传、不提交。
-- 新 `run` 生成模式：先对同一生成配置做本地预检，再建立作业并执行意图与后续阶段；到生成阶段消费已绑定快照。配置预检不是网络提交，也不是业务确认。
-- `generate --analysis-id`：核实分析结果，先完成配置预检，再保存生成关联与来源快照；复用原 Plan / Prompt，不重新调用意图、理解或编译阶段。
-- `resume` 沿用冻结模式与原标识。分析恢复只能推进到分析停点；生成恢复读取自己的来源与配置快照，不依赖原分析目录仍然存在。
+- `precheck-model`：只读核对百炼聊天配置、本地依赖与 `api_key_env` 存在性；不联网、不输出或持久化 Key 值、不建作业、不运行 doctor(generate)。CLI 仅在百炼本地凭据缺失回执后用登录 Shell `exec` 同一 Python 入口一次，继承环境并保留参数与标识；不重复已发出的模型请求。
+- `analyze`：明确只看 Prompt / 不生成时使用，固定 `PLAN_ONLY`，默认 `--until prompt` 返回 `PLANNED`；可按 `--until` 累计停止。意图停点不需要素材；分析不读取生成配置，不向 Wan 上传或提交，但在线模型仍向百炼发送原话及证据 PNG，并产生模型用量。
+- `run`：完整编辑请求默认 `GENERATE`，客户作答后沿原作业继续到交付，不额外等待「生成视频吧」。新生成作业先对同一生成配置做本地预检，再建立作业并执行意图与后续阶段；到生成阶段消费已绑定快照。配置预检不是网络提交，也不是业务确认。
+- `generate --analysis-id`：只看 Prompt 后又明确要求生成时，用原分析 `request_ref` 核实结果，先完成配置预检，再保存生成关联与来源快照；复用原 Plan / Prompt，不重新调用意图、理解或编译阶段。
+- `resume` 沿用冻结模式与原标识。`analyze` 恢复只推进到分析停点；`run` 作业接受当前编辑问题的答案后按冻结模式继续，默认 `GENERATE` 继续生成与交付。`generate` 创建的关联作业不再接受编辑答案，只读取自身来源与配置快照恢复，不依赖原分析目录仍然存在。
 
-正式调用参数见 [运行参考](../../references/runtime.md)。
+统一脚本路由 `run/analyze/resume/generate/status/prompt-tests`；诊断仍用 Python CLI。回执不裁剪，保留 `project/request_ref/task_id` 及原业务字段。`run/analyze/resume` 的 `NEEDS_USER_CHOICE` 正常退出 0；三组 `prompt-tests` 总报告有待答时退出 3，无待答且未全部完成时退出 2。正式调用参数与标识派生见 [运行参考](../../references/runtime.md)。
 
 ## 六阶段
 
 | 阶段 | 模块 / 主要输出 | 外部副作用 |
 |---|---|---|
-| 意图 | `intent_stage.IntentClassifier`；意图分类 | qodercli 纯文本模型调用 |
+| 意图 | `intent_stage.IntentClassifier`；意图分类 | 百炼进程内纯文本单次调用 |
 | 素材 | `material_stage.MaterialPreparation`；原件 / 工作素材绑定、已校验 metadata 与参考图帧 | 本地原件留存、格式适配、完整参考图帧登记与来源绑定 |
-| 理解 | `understanding_stage.EditUnderstandingService`；EditContract 或待答 | 全量 RGB 统计、按需源帧登记、一次 qodercli 编辑理解，必要时补证 / 冻结问题 |
+| 理解 | `understanding_stage.EditUnderstandingService`；EditContract 或待答 | 全量 RGB 统计、按需源帧登记、一次百炼编辑理解，必要时补证 / 冻结问题 |
 | Prompt | `prompt_stage.PromptCompilationStage`；中文 Prompt 与 Plan | 编译本身是纯函数；发布与绑定由编排处理 |
 | 生成 | `generation_stage.GenerationService`；供应商任务 / 下载视频 | 现有授权、同快照冻结、至多一次提交、等待下载 |
 | 交付 | `delivery_stage.DeliveryService`；技术交付回执 | 音频封装与本地技术校验 |
@@ -65,7 +66,7 @@
 
 理解仍全量解码统计 RGB 分组，不因源 PNG 按需登记而免看原视频。≤6 个 distinct RGB 组可用代表帧，其余按数值变化段选择简单源通常 7 张、复杂源最多 16 张源帧，加完整参考图；全作业一次补证后最多 17 张源帧。数值分段不是硬镜头锁，也不是语义穷举。证据版本为 `v2-evidence/2`，规划身份为 `grounded-edit-contract/37`。
 
-编辑理解由 Qwen4-Max 一次读取完整原话、实际答案及同张源帧/参考图，关闭推理，没有源观察或独立审核节点。模型回复与附图、请求及实际模型身份冻结绑定；像素解释不是许可来源，许可只来自原话和实际答案；未决的外观/构型、操作许可与可见实体范围先做真实业务澄清，不让客户认证物理身份；未选实体保持，已确定的目标部件不排除，已答范围不重复问。执行已选范围所必需的缺失像素仍补证或停止，不为无关身份考证阻断。补证保留原证据并追加真实视图，旧冻结不迁移。
+编辑理解由 百炼 qwen4-max 一次读取完整原话、实际答案及同张源帧/参考图，关闭推理，没有源观察或独立审核节点。模型回复与附图、请求及实际模型身份冻结绑定；像素解释不是许可来源，许可只来自原话和实际答案；未决的外观/构型、操作许可与可见实体范围先做真实业务澄清，不让客户认证物理身份；未选实体保持，已确定的目标部件不排除，已答范围不重复问。执行已选范围所必需的缺失像素仍补证或停止，不为无关身份考证阻断。补证保留原证据并追加真实视图，旧冻结不迁移。
 
 编辑理解只使用 READY、NEEDS_USER_CHOICE 和 NEEDS_EVIDENCE 三状态。真实歧义先冻结问题，按同作业答案前缀继续；READY 后校验合同、真实帧引用和最后应用答案，再直接保存，不追加审核或内部纠错。指令要求只按实际许可改变操作，未改变阶段保留手数、接触与支撑，但结构校验不证明自然语言语义；独立业务测试和成片验收另行核对。无补问或补证时通常两次生产模型调用，Prompt 编译仍为纯函数。
 
@@ -98,9 +99,14 @@ JobStore.state 是 checkpoint 的可变上下文，不是另一份权威记录�
 |---|---|
 | 任务 `v2/plan-r1.json` / `edit-plan-binding-r1.json` | 编译产物与理解来源绑定，create-only；controller 校验并绑定，不等同于供应商请求 |
 | 任务 `plan.json` / `plans/vN.json` | 当前发布索引与不可覆盖修订；新 Plan 为 `video-edit/2.2`，旧 2.1 仅由冻结 schema 只读兼容，不重跑理解或编译；存储发布维护索引，Wan 沿任务 state.plan_ref 读取原修订与 Prompt；提交后不能换 Plan |
-| 作业 `confirmed-plan.json` | 生成侧独立来源快照；恢复读取它，不依赖原分析目录，不重新编译 Prompt |
+| 作业 `llm-config.json` | 聊天有效配置与源字节 hash、参数和指纹，create-only 并绑定 checkpoint；续跑不重新按项目配置换模，与生成配置分开 |
+| 作业 `confirmed-plan.json` | 生成侧独立来源快照；新百炼分析的 LLM 配置指纹与响应身份在来源中核验，旧已发布 Plan 不补新配置；恢复读取它，不依赖原分析目录，不重新编译 Prompt |
 | 项目 `config.toml` / 作业 `generation-config.json` | 前者是新作业选路来源，后者冻结同一 ValidatedConfig；已提交恢复不改用项目当前配置 |
 | 任务 `config.snapshot.json` / `request-binding.json` | 任务有效配置与请求、素材、Plan、能力绑定；冻结和提交前各自复核，不合并安全时点 |
+
+LLM 源配置与冻结记录分别为项目 `.video-edit/llm.toml` 与作业 `llm-config.json`，由现有 configuration 安全读取与非写入预检，冻结模型、空间、端点、环境变量名、源字节 hash 和输出参数；聊天配置规则（模型、区域、workspace/端点、环境变量名与三角色参数）归 `adapters/bailian.normalize_bailian_config`。`precheck-model` 与真实 `call` 共用同一只读预检守卫，只报告配置、依赖与凭据存在性，不联网、不读 Key 值。Key 值与其 hash 不持久化。当前只接受 `qwen4-max`；意图、理解与测试推荐共享该作业配置，不提供任意换模或 CLI 参数覆盖。角色指令归具体阶段/测试所有者，组合调用 ModelClient（`call`/`precheck`）；唯一在线实现 bailian，历史身份核验归无 SDK/cv2/numpy 依赖的 model_identity。新身份 `bailian-response-exact/1` 绑定请求/响应模型、响应 ID、配置与完整请求指纹，不伪造旧 actual_models。旧未完成 Qoder 推理明确拒绝，旧已完成冻结事实仍离线读取。新外发收件人为 bailian，旧 qoder-only 许可不能换名复用。参数/格式支持和视觉语义仍待真实授权验证，开发模拟不替代验收。
+
+Wan 的真实 HTTP/OSS 由 bailian_video 承担：各自校验上传、异步 POST、查询、结果下载的端点、响应和超时。wan 保留永久提交意图、任务锁、冻结与持久化对账，不将视频提交放进聊天 SDK 或重试链；现有 config.toml 模板和能力目录未修改，生成哈希语义不变。
 
 三个日志组件也不是可任选删除的重复层：
 
@@ -122,6 +128,6 @@ JobStore.state 是 checkpoint 的可变上下文，不是另一份权威记录�
 ## 图与验证边界
 
 - [技术架构](technical-architecture.mmd)：当前组件与外部依赖。
-- [业务流程](business-flow.mmd)：分析停点、明确生成与提交后恢复；本地配置预检与生成冻结分开表示。
+- [业务流程](business-flow.mmd)：默认全流程、明确只看 Prompt 的停点、后续生成与提交后恢复；本地配置预检与生成冻结分开表示。
 - 源码编译、导入、CLI 参数检查只说明工程装配；不证明视觉理解、收费生成或未知提交恢复通过业务验收。
 - 稳定授权规则：开发阶段不运行自动化测试；理解模型调用、素材上传与 Wan 生成仅在当轮明确授权范围内执行；技术交付回执不等于视觉验收；历史任务、答案、Prompt 与冻结记录不可修改。

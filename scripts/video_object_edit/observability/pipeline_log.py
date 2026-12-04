@@ -27,6 +27,7 @@ _RESERVED = frozenset({
 })
 _TOKEN_COUNTERS = frozenset({
     "input_tokens", "output_tokens", "total_tokens", "max_output_tokens",
+    "cache_tokens", "thinking_tokens",
 })
 _SECRET_KEY = re.compile(
     r"secret|password|passwd|authorization|credential|apikey|token|accesskey|"
@@ -114,7 +115,7 @@ def _redact(value, seen=None, depth=0):
                     key = str(key) if key is None or isinstance(key, (int, float, bool)) else _MASK
                 name = _key_name(key)
                 safe_key = _redact_text(key)
-                if key.casefold() in _TOKEN_COUNTERS and _number(item):
+                if key.casefold() in _TOKEN_COUNTERS and (item is None or _number(item)):
                     result[safe_key] = item
                 elif _SECRET_KEY.search(name) or "base64" in name or "b64" in name:
                     result[safe_key] = _MASK
