@@ -142,15 +142,6 @@ def _intent_accepted(response, request_ref=None):
             'video': None, 'acceptance': 'PENDING'}
 
 
-def _derive_analysis_ref(data):
-    """Derive automatic request_ref for analyze; never includes until."""
-    base = {'project': data['project'], 'target': data['target']}
-    if data.get('source') and data.get('product'):
-        base['inputs'] = {name: state.hash_file(data[name])
-                          for name in ('source', 'product') if data.get(name)}
-    return 'edit-' + state.fingerprint(base)[:24]
-
-
 def _preflight_generation_config(project, config_path, engine):
     from video_object_edit.engine.configuration import resolve_generation_config, verify_config_source
     validated = resolve_generation_config(project, config_path)
@@ -206,27 +197,6 @@ def _inherit_model_environment(result, args, arguments):
                       '-B', entry, *forwarded], {**os.environ, '_VIDEO_EDIT_LOGIN_ENV': '1'})
 
 
-def _derive_run_ref(data, validated=None):
-    checked = JobSpec.from_dict({**data, 'request_ref': 'auto'})
-    configuration = None
-    if checked.mode == 'GENERATE':
-        if validated is None:
-            _fail('CONFIG_PREFLIGHT_REQUIRED')
-        configuration = validated.snapshot
-    base = {'project': str(checked.project), 'target': checked.target,
-            'configuration': configuration,
-            'policy': _read(checked.policy) if checked.policy else None,
-            'inputs': {name: state.hash_file(str(getattr(checked, name)))
-                       for name in ('source', 'product') if getattr(checked, name)}}
-    ref = 'edit-' + state.fingerprint({**base, 'mode': checked.mode})[:24]
-    if checked.mode == 'GENERATE':
-        legacy_ref = 'edit-' + state.fingerprint(base)[:24]
-        if (checked.project / '.video-edit' / 'pipelines' / legacy_ref / 'checkpoint.json').exists():
-            raise VideoEditError('LEGACY_JOB_EXISTS', '生成模式对应的旧作业已存在，请用原作业标识恢复。',
-                                 details={'legacy_request_ref': legacy_ref})
-    return ref
-
-
 def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choice=None):
     logger = None
     job = controller = None
@@ -242,10 +212,9 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
         if data.get('request_ref') is None and data.get('mode') == 'GENERATE':
             validated = _preflight_generation_config(Path(data['project']), data.get('config'), engine)
         if data.get('request_ref') is None:
-            if not isinstance(data.get('source'), str) or not isinstance(data.get('product'), str):
-                data['request_ref'] = 'edit-' + state.fingerprint({k: data.get(k) for k in ('project', 'target', 'mode')})[:24]
-            else:
-                data['request_ref'] = _derive_run_ref(data, validated)
+            if isinstance(data.get('source'), str) and isinstance(data.get('product'), str):
+                JobSpec.from_dict({**data, 'request_ref': 'auto'})
+            data['request_ref'] = 'edit-' + uuid4().hex
         job = PipelineJob(Path(data['project']), data['request_ref'])
         if data.get('mode') == 'GENERATE' and _read(job.root / 'checkpoint.json') is None:
             validated = validated or _preflight_generation_config(job.project, data.get('config'), engine)
@@ -352,7 +321,7 @@ def _run_analysis(spec, vision_client=None, engine_client=None, semaphore=None, 
         data['config'] = None
         non_secret(data)
         if data.get('request_ref') is None:
-            data['request_ref'] = _derive_analysis_ref(data)
+            data['request_ref'] = 'edit-' + uuid4().hex
         data = AnalysisSpec.from_dict(data).to_dict()
         job = PipelineJob(Path(data['project']), data['request_ref'])
         with job.lock():

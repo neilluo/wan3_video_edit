@@ -19,7 +19,7 @@
 
 ## 运行环境
 
-[日常宿主入口](../SKILL.md) 是 `scripts/video_pipeline.sh`。脚本从自身安装位置解析真实 Skill 根，按显式工作根（`--project` 在子命令前）或默认兄弟目录 `.video-object-edit-v2-work` 选择 `.video-edit/.venv/bin/python`。Python CLI 将 `source/product` 普通相对路径按调用目录转为绝对路径，再按既有规则校验；含 `.`、`..` 组件或符号链接的路径仍拒绝，不通过路径归一化绕过检查。直接 Python CLI 的 `--project` 仍为必填。依赖只按本包 pyproject/uv.lock 建立，另需 PATH 中的 FFmpeg/FFprobe 及按下述约定显式配置的百炼环境；缺项停止，不自动安装、不借用其他项目环境、不打印凭据或改全局配置。
+[日常宿主入口](../SKILL.md) 是 `scripts/video_pipeline.sh`。脚本从自身安装位置解析真实 Skill 根，按显式工作根（`--project` 在子命令前）或默认兄弟目录 `.video-object-edit-v2-work` 选择 `.video-edit/.venv/bin/python`。Python CLI 将 `source/product` 普通相对路径按调用目录转为绝对路径，再按既有规则校验；含 `.`、`..` 组件或符号链接的路径仍拒绝，不通过路径归一化绕过检查。有素材的新请求在意图外发前验证 source/product 路径与字段。直接 Python CLI 的 `--project` 仍为必填。依赖只按本包 pyproject/uv.lock 建立，另需 PATH 中的 FFmpeg/FFprobe 及按下述约定显式配置的百炼环境；缺项停止，不自动安装、不借用其他项目环境、不打印凭据或改全局配置。
 
 脚本仅路由 `run/analyze/resume/generate/status/prompt-tests`。完整编辑请求走默认 `GENERATE` 的 `run`，客户作答后沿原作业继续到交付，不额外等待「生成视频吧」。明确只看 Prompt / 不生成才走 `analyze`，默认 `PLAN_ONLY`、到 `PLANNED` 停止；`resume` 沿原冻结模式恢复。
 
@@ -39,7 +39,7 @@
 
 首次 API 前冻结作业 `llm-config.json`：来源路径、源字节哈希、有效配置、三个角色影响输出的参数及指纹。续跑只用冻结记录；已完成的百炼作业按其冻结模型与参数校验后只读恢复，既有 DeepSeek 快照不按当前 Qwen4 参数重验。仍需新模型调用的旧 DeepSeek 作业以 `LLM_CONFIG_CHANGED` 停止，须新建 Qwen4 分析；不修改旧快照。改模型、参数、指令/schema 或证据不能误命中缓存，需要新分析。凭据只冻结环境变量名，不冻结 Key 值或 Key 哈希。历史 `assistant-model-exact/2` 仅纯只读核验；旧完成理解、Plan/Prompt 与提交事实无需新 LLM 配置、Key、SDK 或网络；旧作业仍需 Qoder 推理时以 `LEGACY_INFERENCE_UNSUPPORTED` 停止。展示原待答问题或取消仍零模型调用。仅在实际新聊天外发前要求显式许可的 recipient 为 `bailian`，旧 qoder-only 看图许可不能用于百炼聊天。TEST_RESPONDER 实际调用前也从 checkpoint 绑定的 spec 取得显式 policy，核对原 policy 文件的冻结 hash、作业及素材绑定，再验证收件人；不读取未绑定的 automatic-policy 作为聊天许可，不写回、改名或重冻旧 policy。显式 policy=None 的新测试作业保留原测试授权约束。纯读取和 Wan 授权校验不因收件人 qoder 而拒绝；模式已明确为 GENERATE 且证据确定未提交的旧预检恢复，仍按原 Wan 上传/单次许可和原 policy hash 执行，不改名、写回或重冻旧 policy。mode=None 的旧恢复限制不变。
 
-意图、带图理解与 TEST_RESPONDER 均用 strict JSON Schema；理解另加 /37 本地合同、证据与答案校验，TEST_RESPONDER 独立校验当前推荐。不接受数组包裹或补齐缺失字段。请求无工具、SDK/HTTP 重试为零、显式关闭思考，不追加修正调用。公开同步单次接口内部用 AsyncOpenAI 和异步 HTTP 传输，绝对总 deadline 从请求准备开始，覆盖 DNS、连接、上传、等待和完整响应读取；DNS 使用 pycares 公共 Channel 接口（event_thread=false、tries=1），仅替换本次独占事件循环的 getaddrinfo，并在 finally 恢复、取消查询、移除读写监听/定时器及关闭 channel，不走 asyncio 的阻塞 DNS 线程池；TLS 握手前的已连接流由当前传输明确持有；start_tls 的 BaseException（含取消）先关闭底层流再抛原异常，尚无 response 时也会清理。此处仅对所拥有的 HTTPX/httpcore 锁定版本连接池做必要窄适配，不改依赖源码或全局 backend；verify、原 URL/Host/SNI、禁 redirect 和零重试保持。每次传输操作及分块读取收紧到剩余预算，耗尽时取消当前 await、关闭本地流/client，无后台线程继续请求，不接受迟到响应。90/120 秒总额度及原 token 上限不变。有限 JSON/哈希/Base64 同步准备和解析不能由 Python 异步取消抢占，但计入总时限并在网络前/结果接受前检查，超时不外发或接受结果。pycares 的库内部延迟资源释放线程只释放已取消的 channel，不继续 DNS/HTTP 查询，也不阻塞本次事件循环退出；不宣称进程完全没有库内部线程。取消本地等待不保证供应商撤销已收到的请求。HTTP 400/429/5xx 的 APIStatusError 只提取已知且过滤后的 request ID，缺失为 null；不记录异常 body 或 headers 整体。当前北京业务空间的 Qwen4 strict JSON Schema 已在真实意图、理解与测试推荐调用中验证；其他区域的供应商支持和成片效果不据此保证。响应模型、usage 与视觉语义仍分别核对，未知用量保持 null。PipelineLogger 记录真实 HTTP 耗时、请求/响应 ID 和 input/output/total/cache/thinking tokens，未知为 null；缓存重放不追加 API 计费事件，不记录请求头、Base64 或 SDK 整对象。三日志职责不变。
+意图、带图理解与 TEST_RESPONDER 均用 strict JSON Schema；理解另加 /38 本地合同、证据与答案校验，TEST_RESPONDER 独立校验当前推荐。不接受数组包裹或补齐缺失字段。请求无工具、SDK/HTTP 重试为零、显式关闭思考，不追加修正调用。公开同步单次接口内部用 AsyncOpenAI 和异步 HTTP 传输，绝对总 deadline 从请求准备开始，覆盖 DNS、连接、上传、等待和完整响应读取；DNS 使用 pycares 公共 Channel 接口（event_thread=false、tries=1），仅替换本次独占事件循环的 getaddrinfo，并在 finally 恢复、取消查询、移除读写监听/定时器及关闭 channel，不走 asyncio 的阻塞 DNS 线程池；TLS 握手前的已连接流由当前传输明确持有；start_tls 的 BaseException（含取消）先关闭底层流再抛原异常，尚无 response 时也会清理。此处仅对所拥有的 HTTPX/httpcore 锁定版本连接池做必要窄适配，不改依赖源码或全局 backend；verify、原 URL/Host/SNI、禁 redirect 和零重试保持。每次传输操作及分块读取收紧到剩余预算，耗尽时取消当前 await、关闭本地流/client，无后台线程继续请求，不接受迟到响应。90/120 秒总额度及原 token 上限不变。有限 JSON/哈希/Base64 同步准备和解析不能由 Python 异步取消抢占，但计入总时限并在网络前/结果接受前检查，超时不外发或接受结果。pycares 的库内部延迟资源释放线程只释放已取消的 channel，不继续 DNS/HTTP 查询，也不阻塞本次事件循环退出；不宣称进程完全没有库内部线程。取消本地等待不保证供应商撤销已收到的请求。HTTP 400/429/5xx 的 APIStatusError 只提取已知且过滤后的 request ID，缺失为 null；不记录异常 body 或 headers 整体。当前北京业务空间的 Qwen4 strict JSON Schema 已在真实意图、理解与测试推荐调用中验证；其他区域的供应商支持和成片效果不据此保证。响应模型、usage 与视觉语义仍分别核对，未知用量保持 null。PipelineLogger 记录真实 HTTP 耗时、请求/响应 ID 和 input/output/total/cache/thinking tokens，未知为 null；缓存重放不追加 API 计费事件，不记录请求头、Base64 或 SDK 整对象。三日志职责不变。
 
 Wan 冻结、永久意图、锁/状态、至多一次视频 POST 与 UNKNOWN 原标识对账仍归 wan；上传策略/OSS、异步视频 POST、查询和下载的真实 HTTP 在 bailian_video。聊天格式或重试不用于视频；config.toml 模板与能力目录及生成哈希语义不变。不声称 provider exactly-once。
 
@@ -168,13 +168,13 @@ sh "<ENTRY>" --project "<PROJECT>" prompt-tests --cases "<外部清单JSON>" \
 
 ## 模式与作业标识
 
-- `mode` 取 `PLAN_ONLY` 或 `GENERATE`，写入 JobSpec、`spec.json`、自动标识和核心任务 `plan.context.json`，四处必须一致，否则 `MODE_MISMATCH`。
+- `mode` 取 `PLAN_ONLY` 或 `GENERATE`，写入 JobSpec、`spec.json` 和核心任务 `plan.context.json`，三处必须一致，否则 `MODE_MISMATCH`。
 - 分析作业（`analyze` 创建）始终为 `PLAN_ONLY`，不可变。`generate` 创建关联的 `GENERATE` 作业，不修改原分析记录。
-- `analyze` 自动标识：`base = {project, target}`，同时提供 source/product 时加入两者的文件哈希 `inputs`；`request_ref = 'edit-' + fingerprint(base)[:24]`，不包含 `until`。同参数重复调用恢复同一分析。
-- `run` 自动标识：`binding = {project, target, configuration, policy, inputs, mode}`，`request_ref = 'edit-' + fingerprint(binding)[:24]`；`inputs` 是 source/product 的文件哈希，GENERATE 的 `configuration` 来自已验证有效快照，PLAN_ONLY 为 null 且不读取 Wan 配置。同参数重复调用恢复同一作业。
+- `analyze` 自动标识：未提供 `--request-ref` 时，每次调用新建作业并分配 `request_ref = 'edit-' + uuid4().hex`，不按 project、target 或素材哈希派生。相同参数重复调用得到不同作业，重新进行意图与理解并产生模型用量；要继续原作业，用回执中的 `request_ref` 执行 `resume`。
+- `run` 自动标识：未提供 `--request-ref` 时同样每次分配新的 `edit-` 标识并新建作业；GENERATE 仍先完成生成配置预检，PLAN_ONLY 不读取 Wan 配置。新 `run` 是独立的新生成请求，可能产生新的费用，不是旧作业的缓存或续跑。
 - 生成关联标识：`gen- + fingerprint({project, analysis_id, plan_hash})[:24]`。同一分析 + 同一 Plan hash 永远派生同一 ref，幂等。
 - 同一 `request_ref` 换模式，或分析标识已关联其他作业，均硬停 `MODE_MISMATCH`；`PLAN_ONLY` 作业永不转生成，要生成须显式发起 `generate` 或新的 GENERATE 请求。
-- 旧标识检查：仅 GENERATE 且自动派生标识时，用去掉 `mode` 的旧算法算出旧标识，若 `<PROJECT>/.video-edit/pipelines/<旧标识>/checkpoint.json` 存在则抛 `LEGACY_JOB_EXISTS`（details 带 `legacy_request_ref`），必须用原标识恢复，不能借新标识把旧提交当成新订单。`PLAN_ONLY` 不做此检查。
+- 旧作业恢复：按输入派生的旧标识作业不再被新请求自动命中。继续、对账旧作业（含 `SUBMISSION_UNKNOWN`）或带答案恢复，一律用其原 `request_ref` 执行 `resume` / `status`，不换新标识重跑。
 - 升级前创建的作业 `mode` 为 None，只按下文只读恢复，不补造默认值。
 
 ## 输入与帧
@@ -201,12 +201,12 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 2. 已有待答问题：重新展示或保持取消，不调模型。
 3. 编辑理解保留全量解码 RGB 分组；≤6 个 distinct RGB 组可用代表帧，其余按数值变化段选择简单源通常7张、复杂源最多16张源帧，另加完整参考图。百炼 qwen4-max 一次读取原话、源帧、参考图与实际答案，关闭推理，输出三状态编辑理解结果；没有额外观察、审核或内部纠错节点。数值采样不证明穷举全部镜头或动作。
 4. `NEEDS_EVIDENCE`：全作业最多补证一次，保留上次全部源帧，加一个真实时间点或原生裁剪及参考图，最多17张源帧。没有增量、额度已用或补证后仍看不清，以 `EVIDENCE_INSUFFICIENT` 停止，记录 `NO_PROGRESS`、`FOLLOWUP_USED` 或 `STILL_UNCLEAR` 及缺失事实，不扩大额度。
-5. `NEEDS_USER_CHOICE`：冻结具体业务问题和2–4个互斥选项，`run/analyze/resume` 正常返回退出码0。每个选项明确一个结果，操作变化不扩散到未改变的静态持握阶段；非READY的 applied_option_id 为null。回答后在同一证据上读取截至当前问题的答案前缀，READY的应用ID须匹配最后实际答案。每轮最多两个业务问题，仍不明确以 `TARGET_UNRESOLVED` 停止。
+5. `NEEDS_USER_CHOICE`：冻结具体业务问题和2–4个互斥选项，`run/analyze/resume` 正常返回退出码0。每个选项明确一个结果；基于原话限制与当前证据存在可行优选时恰好一个原选项 label 末尾带「（推荐）」，无可行优选不标记，推荐只供客户参考、不替客户选择，question / label / description 分工见 [agent-prompts.md](agent-prompts.md) 理解节点的模型协议段；操作变化不扩散到未改变的静态持握阶段；非READY的 applied_option_id 为null。回答后在同一证据上读取截至当前问题的答案前缀，READY的应用ID须匹配最后实际答案。每轮最多两个业务问题，仍不明确以 `TARGET_UNRESOLVED` 停止。
 6. 百炼严格响应、身份、非法理解输出、答案未执行及冻结绑定失败直接 `STOPPED` 硬停，不写 pending 问题，不进入重新分析/取消。例如理解回复 `{"status":"READY","status":"READY"}` 返回 `VISION_PROTOCOL_ERROR`，一次理解后停止，choice_kind 为 null。理解阶段的 `VISION_TIMEOUT` 和其他未列入硬停集合的可恢复技术异常，才沿既有 `PLANNING_FAILED` 重新分析/取消，同作业最多三轮；原答案前缀、轮次与补证额度规则不变。意图/测试调用失败不进入理解技术恢复。
 7. READY有多个候选且原话未指定、当前答案未被应用时，程序转为原实体选择问题，不因答案非空跳过；通过合同、实际帧引用、答案应用与冻结绑定校验后直接保存理解结果，再确定性编译新 `video-edit/2.2` Plan与Prompt，不增加模型审核。结构合法不等于语义通过，测试和成片验收另行核对。
 8. `PLAN_ONLY` 到Prompt返回；`GENERATE` 继续原生成与交付流程。
 
-无补问或补证时通常两次生产模型调用（意图 + 编辑理解），Prompt编译不调用模型。证据版本 `v2-evidence/2`，规划身份 `grounded-edit-contract/37`。旧未完成规划不能混用新身份，原计划、问题与答案不迁移或覆写。
+无补问或补证时通常两次生产模型调用（意图 + 编辑理解），Prompt编译不调用模型。证据版本 `v2-evidence/2`，规划身份 `grounded-edit-contract/38`。旧未完成规划不能混用新身份，原计划、问题与答案不迁移或覆写。
 
 `plan.json` 已存在且已绑定时直接校验后返回，不重复调模型；已进入生成承诺的作业只恢复冻结计划。每次模型调用（含缓存重放）都把 `{key, model, input_tokens, output_tokens, wall_ms, cached}` 记入结果的 `planning_calls`。
 
@@ -232,7 +232,7 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 | `edit-intent.json` | 意图分类结果，绑定原文、模型、指令、schema、调用参数及 LLM 配置指纹 |
 | `confirmed-plan.json` | 已确认 Plan 快照（generate 时由 `confirmed_plan.load_confirmed_analysis` 核验生成） |
 | `generate-association.json` | 生成关联记录（create-only），绑定分析 ID、Plan/Prompt hash、配置/策略指纹 |
-| `v2/planning-context.json` | 编辑理解身份：版本 `grounded-edit-contract/37`、role、model、model_verification、config_fingerprint、parameters、max_output_tokens、schema_hash、instruction_hash、evidence_sampling |
+| `v2/planning-context.json` | 编辑理解身份：版本 `grounded-edit-contract/38`、role、model、model_verification、config_fingerprint、parameters、max_output_tokens、schema_hash、instruction_hash、evidence_sampling |
 | `v2/<key>.json` | 单次理解调用的响应、metrics、input_binding 与证据；重放核对角色、payload/指令/schema/参数/证据哈希、模型身份及附图未变 |
 | `v2/planning-followup.json` | create-only 的补证额度占用记录，重新分析不重置 |
 | `v2/pending-choice-<n>.json` / `v2/user-choice-<n>.json` | 问题与回答 |
@@ -302,7 +302,6 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 | `MODE_MISMATCH` | 同一作业换了模式，或任务记录的模式与作业不一致 | 硬停 |
 | `MODE_NOT_GENERATE` | 只看 Prompt 或旧任务不能冻结、提交、写生成快照 | 硬停 |
 | `PLAN_ONLY_TASK` | 只看 Prompt 的任务不能等待下载 | 硬停 |
-| `LEGACY_JOB_EXISTS` | 生成模式自动标识对应的旧作业已存在 | 用原标识恢复 |
 | `LEGACY_RESTORE_ONLY` | 升级前的未提交作业不再继续 | 用新请求重新运行 |
 | `CONFIG_SNAPSHOT_MISMATCH` | 任务里已有不同的生成配置快照 | 硬停 |
 | `LLM_CONFIG_REQUIRED` | 新在线分析缺少项目 llm.toml、作业冻结配置，或 `precheck-model` 找不到聊天配置 | 停止；显式准备新分析配置，不迁移旧作业 |

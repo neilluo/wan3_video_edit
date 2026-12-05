@@ -14,7 +14,7 @@ from video_object_edit.media.pipeline_evidence import build_evidence
 from video_object_edit.storage import state
 
 _IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
-_PLANNING_VERSION = 'grounded-edit-contract/37'
+_PLANNING_VERSION = 'grounded-edit-contract/38'
 _MAX_PLANNING_ATTEMPTS = 3
 _MAX_EDIT_CHOICES = 2
 _UNDERSTANDING_INSTRUCTIONS = (
@@ -42,6 +42,15 @@ _UNDERSTANDING_INSTRUCTIONS = (
     '每项只给一个明确结果，不用“或”打包多种操作；合理的组合范围作为单独选项。'
     '泛称“替换”不自动选择仅换外观或采用参考构型。源操作不兼容参考构型时给具体业务选项，'
     '可提出一种单一明确的新操作供用户选择，不要求所有选项都保留原不兼容操作；未选择不能执行。'
+    '默认推荐目标是整段新商品呈现一致：基于原话限制与当前证据，优先推荐让参考构型、标识、内容物与演示动作相容、'
+    '必要连带范围最小的完整方案；默认推荐不是许可，不替客户选择，不猜未见属性。'
+    'NEEDS_USER_CHOICE 时，有可据以优选的方案才在唯一优选 label 末尾加（推荐）；没有可行优选不标记，'
+    '不为制造推荐补问，READY 无问题不要求标记。'
+    'question 简短说明推荐哪种结果、可见差异与依据；推荐理由、评价和方案比较只写在 question，不进入 description；label 只写简短方案名与推荐标记；'
+    '每个 description 只写完整单一可执行结果，包括对象范围、参考用法、本方案适用阶段的必要调整与保持，'
+    '不写推荐理由、评价、比较或内部子分支。'
+    '选定后原话与实际选中 description 是执行权威，不为迎合推荐改写；'
+    'READY 仍把每条实际已选 description 原样全条收入 allowed_changes。'
     '只有执行已选范围真正需要的像素事实缺失才用 NEEDS_EVIDENCE，missing_evidence 说明缺什么，'
     'frame_requests 只含一个 {time_seconds, region}：时间在源时长内，区域按原生源帧归一化或 null。'
     '细节优先请求原生区域，不重复已附视图；未知像素保持未知，静态握持不推断运动，不补造采样间事件。'
