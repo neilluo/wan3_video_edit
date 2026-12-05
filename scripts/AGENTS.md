@@ -4,7 +4,7 @@
 
 ## 固定职责
 
-`video_pipeline.py`、`video_edit.py` 是两个 Python CLI 入口；真正实现放在 `video_object_edit/`，入口不重导出内部 API。`video_pipeline.sh` 是薄统一路由，只解析真实 Skill 根、工作根与锁定解释器，直接执行 `video_pipeline.py` 的 `run/analyze/resume/generate/status/prompt-tests`，不实现业务阶段。
+`video_pipeline.py`、`video_edit.py` 是两个生产 Python CLI 入口；真正实现放在 `video_object_edit/`，入口不重导出内部 API。`video_pipeline.sh` 是薄统一路由，只解析真实 Skill 根、工作根与锁定解释器，直接执行 `video_pipeline.py` 的 `run/analyze/resume/generate/status/prompt-tests`，不实现业务阶段。开发专属 `video_poc.py` 提供两臂 Prompt-only 对照、独立 worker 与 Plugin 装配；开发实现隔离在相邻的 `video_object_edit_poc/` 包，分别由 `prompt_contrast.py` 和 `plugin_package.py` 负责，不放入生产 `video_object_edit/`，不进入生产统一路由，不拥有 Wan 出口。开发包可以复用生产接口，生产代码不得反向导入开发包；局部约束见 [video_object_edit_poc/AGENTS.md](video_object_edit_poc/AGENTS.md)。
 
 | 位置 | 职责与现有模块 |
 |---|---|

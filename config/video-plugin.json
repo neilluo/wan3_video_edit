@@ -1,0 +1,13 @@
+{
+  "name": "video-object-edit",
+  "displayName": "视频对象编辑与开发 PoC",
+  "version": "0.1.0",
+  "description": "将生产视频对象编辑 Skill 与开发专属 Prompt-only 对照 PoC 打包，共享业务源码并保留客户确认与生成授权边界。",
+  "keywords": [
+    "video-editing",
+    "object-replacement",
+    "wan3",
+    "prompt-only",
+    "poc"
+  ]
+}

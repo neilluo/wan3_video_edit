@@ -30,6 +30,7 @@ PY="$PROJECT/.video-edit/.venv/bin/python"
 |---|---|---|
 | 宿主如何调用、何时提问或停止 | [SKILL.md](SKILL.md) | 执行技能时读，不拿开发报告代替 |
 | 修改源码、入口、导入与职责边界 | [scripts/AGENTS.md](scripts/AGENTS.md) | 修改任一 Python 文件前读 |
+| 视频 Skill 开发 PoC、两臂对照与 Plugin 装配 | [开发工具规范](scripts/video_object_edit_poc/AGENTS.md) | 先读项目 PoC Skill；开发代码不进入生产六阶段 |
 | 需求、Spec、实施、复核、验收与关闭 | [docs/AGENTS.md](docs/AGENTS.md#完整开发流程) | 开发变更时读流程，再只读当前需求的 Spec |
 | 修改运行手册或模型节点说明 | [references/AGENTS.md](references/AGENTS.md) | 仅加载相关运行手册 |
 | 修改配置模板与能力目录 | [config/AGENTS.md](config/AGENTS.md) | 涉及生成配置或供应商能力时读 |
@@ -38,7 +39,7 @@ PY="$PROJECT/.video-edit/.venv/bin/python"
 | 历史与认知成本评审 | [docs/reviews/2026-11-29-repository-audit.md](docs/reviews/2026-11-29-repository-audit.md) | 追溯动机与简化依据时读 |
 
 根目录只放 `AGENTS.md`、`SKILL.md`、`pyproject.toml`、`uv.lock` 和必要的仓库配置文件。
-源码归 `scripts/`；运行参考归 `references/`；可发布配置归 `config/`；架构、设计与审计归 `docs/`。
+源码归 `scripts/`；生产实现归 `scripts/video_object_edit/`，开发 PoC 与 Plugin 装配隔离在 `scripts/video_object_edit_poc/`，生产不得反向依赖开发包。运行参考归 `references/`；可发布配置归 `config/`；架构、设计与审计归 `docs/`。
 任务、证据、Prompt 日志、客户素材、视频、临时报告和缓存不进入这些发布目录；默认工作根位于仓库父目录的 `.video-object-edit-v2-work`。
 新增文件先确定职责与归属，优先修改已有文件；不创建没有实际用途的目录或 `utils/common/core` 杂物层。
 

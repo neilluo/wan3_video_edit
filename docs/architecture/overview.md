@@ -31,6 +31,7 @@
 | `scripts/video_edit.py` | 调用 engine CLI 的正式脚本入口 | 不替代宿主业务入口授权 |
 | `scripts/video_object_edit/contracts.py` | 语义合同、Plan、错误、纯校验与 Prompt 渲染；源状态用于核对，目标状态和允许改动用于编译 | 不执行网络、存储或阶段编排 |
 | `application/` | CLI 装配、作业生命周期、固定顺序、来源快照，以及复用分析/同作业恢复的三组 Prompt-only 自主作答测试执行 | 不自行理解物体或改写已确认 Prompt |
+| `scripts/video_object_edit_poc/`（生产包之外） | 开发专属两臂对照、隔离 worker 与 Plugin 白名单装配，入口为 `scripts/video_poc.py` | 不作为生产依赖，不改变六阶段或拥有 Wan 生成出口 |
 | `stages/` | 六个具体业务阶段 | 不发展通用可插拔 Stage 框架 |
 | `storage/` | 文件原语、作业与产物绑定、Plan 发布、冻结配置 / 修订读取、冻结问答 | 不推断语义正确或再次提交许可 |
 | `adapters/` | 公开单次模型协议与只读预检、纯身份核验、百炼聊天/视频通信与 DashScope 配置规则、引擎子进程、Wan 冻结与对账 | 不替用户选择编辑对象 |
