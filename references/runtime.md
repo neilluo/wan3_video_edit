@@ -1,5 +1,7 @@
 # 运行细节
 
+现行实现采用原生高清多图输入，并包含方案推荐与多对象 Prompt 编译改进；生产仍保持六阶段，独立源观察仅限仓外开发 PoC。原生像素、多图在线技术检查和三组真实 Prompt-only 已完成；用户三组成片手测反馈整体效果明显改善，尚不构成逐帧视觉验收或通用效果保证，文本复核仍有失败与歧义。Prompt-only 测试不调用 Wan、不上传素材到 Wan、不检查生成凭据；正式生成仍沿既有授权与冻结规则。
+
 统一调用脚本为 `scripts/video_pipeline.sh`，直接执行业务 CLI `scripts/video_pipeline.py`，实现位于 `scripts/video_object_edit/application/video_pipeline.py`。本地引擎命令见 engine-runtime.md。
 
 ## 阶段与模块
@@ -29,7 +31,7 @@
 
 新在线分析使用 `<PROJECT>/.video-edit/llm.toml`，非秘密模板为 `config/llm.example.toml`。显式填写 `schema_version=video-edit-llm/1`、`model=qwen4-max`、`region=cn-beijing|ap-southeast-1`、实际 `workspace_id` 和 `api_key_env`；当前解析器只接受这一模型，不支持任意换模。端点只由声明生成 `https://<workspace_id>.<region>.maas.aliyuncs.com/compatible-mode/v1`，不接受用户自定义 URL 或空空间。模板不是默认配置，不修改真实客户配置，Key 只由运行环境注入。聊天配置规则（模型、区域、workspace/端点、环境变量名与三角色参数）归 `adapters/bailian.normalize_bailian_config`；`engine/configuration` 只做安全读取、源哈希、create-only 冻结与指纹复核。`precheck-model --project` 只读核对同一份配置、本地依赖与 `api_key_env` 是否存在，不联网、不输出或持久化 Key 值、不建作业；真实 `call` 也先走同一预检守卫，发送前复核 Key。`resolve_llm_config` 是同一安全读取的非写入入口。
 
-三个角色使用同一作业冻结配置，temperature=0、enable_thinking=false，参数由 `configuration.llm_parameters` 派生，不接受 CLI 覆盖：
+三个角色使用同一作业冻结配置，temperature=0、enable_thinking=false，参数由 `configuration.llm_parameters` 派生，不接受 CLI 覆盖。编辑理解与 TEST_RESPONDER 带图时按同一有序原生 PNG 列表发送，Qwen4-Max 默认 `detail=high`；意图仍为纯文本。模型、thinking、temperature、输出上限、总时限及数值采样规则不变：
 
 | 角色 | 总时限 | 输出上限 | 请求格式 |
 |---|---|---|---|
@@ -39,7 +41,7 @@
 
 首次 API 前冻结作业 `llm-config.json`：来源路径、源字节哈希、有效配置、三个角色影响输出的参数及指纹。续跑只用冻结记录；已完成的百炼作业按其冻结模型与参数校验后只读恢复，既有 DeepSeek 快照不按当前 Qwen4 参数重验。仍需新模型调用的旧 DeepSeek 作业以 `LLM_CONFIG_CHANGED` 停止，须新建 Qwen4 分析；不修改旧快照。改模型、参数、指令/schema 或证据不能误命中缓存，需要新分析。凭据只冻结环境变量名，不冻结 Key 值或 Key 哈希。历史 `assistant-model-exact/2` 仅纯只读核验；旧完成理解、Plan/Prompt 与提交事实无需新 LLM 配置、Key、SDK 或网络；旧作业仍需 Qoder 推理时以 `LEGACY_INFERENCE_UNSUPPORTED` 停止。展示原待答问题或取消仍零模型调用。仅在实际新聊天外发前要求显式许可的 recipient 为 `bailian`，旧 qoder-only 看图许可不能用于百炼聊天。TEST_RESPONDER 实际调用前也从 checkpoint 绑定的 spec 取得显式 policy，核对原 policy 文件的冻结 hash、作业及素材绑定，再验证收件人；不读取未绑定的 automatic-policy 作为聊天许可，不写回、改名或重冻旧 policy。显式 policy=None 的新测试作业保留原测试授权约束。纯读取和 Wan 授权校验不因收件人 qoder 而拒绝；模式已明确为 GENERATE 且证据确定未提交的旧预检恢复，仍按原 Wan 上传/单次许可和原 policy hash 执行，不改名、写回或重冻旧 policy。mode=None 的旧恢复限制不变。
 
-意图、带图理解与 TEST_RESPONDER 均用 strict JSON Schema；理解另加 /38 本地合同、证据与答案校验，TEST_RESPONDER 独立校验当前推荐。不接受数组包裹或补齐缺失字段。请求无工具、SDK/HTTP 重试为零、显式关闭思考，不追加修正调用。公开同步单次接口内部用 AsyncOpenAI 和异步 HTTP 传输，绝对总 deadline 从请求准备开始，覆盖 DNS、连接、上传、等待和完整响应读取；DNS 使用 pycares 公共 Channel 接口（event_thread=false、tries=1），仅替换本次独占事件循环的 getaddrinfo，并在 finally 恢复、取消查询、移除读写监听/定时器及关闭 channel，不走 asyncio 的阻塞 DNS 线程池；TLS 握手前的已连接流由当前传输明确持有；start_tls 的 BaseException（含取消）先关闭底层流再抛原异常，尚无 response 时也会清理。此处仅对所拥有的 HTTPX/httpcore 锁定版本连接池做必要窄适配，不改依赖源码或全局 backend；verify、原 URL/Host/SNI、禁 redirect 和零重试保持。每次传输操作及分块读取收紧到剩余预算，耗尽时取消当前 await、关闭本地流/client，无后台线程继续请求，不接受迟到响应。90/120 秒总额度及原 token 上限不变。有限 JSON/哈希/Base64 同步准备和解析不能由 Python 异步取消抢占，但计入总时限并在网络前/结果接受前检查，超时不外发或接受结果。pycares 的库内部延迟资源释放线程只释放已取消的 channel，不继续 DNS/HTTP 查询，也不阻塞本次事件循环退出；不宣称进程完全没有库内部线程。取消本地等待不保证供应商撤销已收到的请求。HTTP 400/429/5xx 的 APIStatusError 只提取已知且过滤后的 request ID，缺失为 null；不记录异常 body 或 headers 整体。当前北京业务空间的 Qwen4 strict JSON Schema 已在真实意图、理解与测试推荐调用中验证；其他区域的供应商支持和成片效果不据此保证。响应模型、usage 与视觉语义仍分别核对，未知用量保持 null。PipelineLogger 记录真实 HTTP 耗时、请求/响应 ID 和 input/output/total/cache/thinking tokens，未知为 null；缓存重放不追加 API 计费事件，不记录请求头、Base64 或 SDK 整对象。三日志职责不变。
+意图、带图理解与 TEST_RESPONDER 均用 strict JSON Schema；编辑理解另加 /42 本地合同、证据与答案校验，TEST_RESPONDER 独立校验当前推荐；测试推荐、原问题与证据复核、同题答案消费及恢复推进在同一可重入作业锁内完成，不能把旧问题的选项 ID 串用到新问题。不接受数组包裹或补齐缺失字段。请求无工具、SDK/HTTP 重试为零、显式关闭思考，不追加修正调用。公开同步单次接口内部用 AsyncOpenAI 和异步 HTTP 传输，绝对总 deadline 从请求准备开始，覆盖 DNS、连接、上传、等待和完整响应读取；DNS 使用 pycares 公共 Channel 接口（event_thread=false、tries=1），仅替换本次独占事件循环的 getaddrinfo，并在 finally 恢复、取消查询、移除读写监听/定时器及关闭 channel，不走 asyncio 的阻塞 DNS 线程池；TLS 握手前的已连接流由当前传输明确持有；start_tls 的 BaseException（含取消）先关闭底层流再抛原异常，尚无 response 时也会清理。此处仅对所拥有的 HTTPX/httpcore 锁定版本连接池做必要窄适配，不改依赖源码或全局 backend；verify、原 URL/Host/SNI、禁 redirect 和零重试保持。每次传输操作及分块读取收紧到剩余预算，耗尽时取消当前 await、关闭本地流/client，无后台线程继续请求，不接受迟到响应。90/120 秒总额度及原 token 上限不变。有限 JSON/哈希/Base64 同步准备和解析不能由 Python 异步取消抢占，但计入总时限并在网络前/结果接受前检查，超时不外发或接受结果。pycares 的库内部延迟资源释放线程只释放已取消的 channel，不继续 DNS/HTTP 查询，也不阻塞本次事件循环退出；不宣称进程完全没有库内部线程。取消本地等待不保证供应商撤销已收到的请求。HTTP 400/429/5xx 的 APIStatusError 只提取已知且过滤后的 request ID，缺失为 null；不记录异常 body 或 headers 整体。当前北京业务空间的 Qwen4 strict JSON Schema 已在真实意图、理解与测试推荐调用中验证；原生多图在线接收另有技术验证；请求不显式传 `detail`，`high` 为官方默认，不据此保证服务端像素处理或视觉效果。其他区域的供应商支持和成片效果不据此保证。响应模型、usage 与视觉语义仍分别核对，未知用量保持 null。PipelineLogger 记录真实 HTTP 耗时、请求/响应 ID 和 input/output/total/cache/thinking tokens，未知为 null；缓存重放不追加 API 计费事件，不记录请求头、Base64 或 SDK 整对象。三日志职责不变。
 
 Wan 冻结、永久意图、锁/状态、至多一次视频 POST 与 UNKNOWN 原标识对账仍归 wan；上传策略/OSS、异步视频 POST、查询和下载的真实 HTTP 在 bailian_video。聊天格式或重试不用于视频；config.toml 模板与能力目录及生成哈希语义不变。不声称 provider exactly-once。
 
@@ -100,7 +102,7 @@ sh "<ENTRY>" --project "<PROJECT>" prompt-tests --cases "<外部清单JSON>" \
 - `precheck-model`：只读核对 `.video-edit/llm.toml` 的 DashScope/百炼 schema、模型、区域、workspace、端点、`openai/httpx/pycares` 可导入性及 `api_key_env` 是否存在；输出 `provider/configuration_status/credential_present/dependencies/network_checked=false` 与失败 `error_code/missing`。不联网、不输出或持久化 Key 值、不建作业、不写 llm-config，也不运行 doctor(generate)。
 - `analyze`：`--project`、`--target` 必填。`--until` 默认 `prompt`。`--until intent` 不需素材；`--until understanding` 需要 `--source` 和 `--product`；`--until prompt` 编译 Prompt 但不生成。不需 Wan 密钥/配置。
 - `prompt-tests`：本轮清单契约为 `prompt-tests/3`，恰好三组唯一 `id` 为 `shoebox/perfume/pot`，每例只接受 `id/source/product/target` 四字段。调用方只提供当前素材与初始原请求，不提供旧确认摘要或商品答案预设。清单仍须为不超过 2 MiB 的普通 JSON 文件，非阻塞读取并拒绝 FIFO、设备和符号链接；相对素材路径以清单父目录解析。模板为 `config/prompt-tests.example.json`，不是素材或答案默认值。
-  - 三组可并行调用 `run_analysis`。百炼 qwen4-max 测试角色以 `source=TEST_RESPONDER`，仅依据当前原请求、证据、原问题与原选项推荐；有唯一显式推荐优先，无标记时形成本轮唯一模型推荐。不得按编号、商品类别、旧答案或隐藏期望选择。模型推荐输出 `option_id`（当前原选项 ID 或 null）、`reason`（仅供报告）与 `recommendation_source`，来源为 `CURRENT_OPTION_MARKER`、`CURRENT_MODEL_RECOMMENDATION` 或 `NO_UNIQUE_RECOMMENDATION`。
+  - 三组可并行调用 `run_analysis`。百炼 qwen4-max 测试角色以 `source=TEST_RESPONDER`，有图时读取与该轮理解相同的有序原生 `native_images` 与元数据，默认 `detail=high`，不使用用户预览拼图，无图时仍不附图。仅依据当前原请求、证据、原问题与原选项推荐；有唯一显式推荐优先，无标记时形成本轮唯一模型推荐。不得按编号、商品类别、旧答案或隐藏期望选择。模型推荐输出 `option_id`（当前原选项 ID 或 null）、`reason`（仅供报告）与 `recommendation_source`，来源为 `CURRENT_OPTION_MARKER`、`CURRENT_MODEL_RECOMMENDATION` 或 `NO_UNIQUE_RECOMMENDATION`。
   - 无法唯一推荐保留待答，记录 null 和未完成原因，不自动 cancel；实际唯一推荐原 cancel 可执行原取消流程。技术 retry/cancel 仍仅技术恢复，来源 `TECHNICAL_RECOVERY`；意图 edit 仅依据当前编辑请求，来源 `CURRENT_EDIT_REQUEST`。原轮次/问题/补证额度不增，不借新身份、环境或新许可绕过冻结约束；无进展、缺素材或依赖缺失如实失败。
   - 推荐选择沿同一作业及原输入传入 choice 恢复，不修改已冻结请求、不反复问真人；只有所选原选项进入理解，测试 reason 不传入，不替选项补分支或收窄、扩张许可。真实生产新业务歧义仍由客户确认，测试角色不是生产自动确认，也不是生成授权。
   - 引擎守卫仍只允许离线 doctor、PLAN_ONLY prepare 与本地分析命令，禁止配置/凭据预检、Wan 上传、冻结、提交与等待。每轮使用新运行标识；每例结束在私有工作根 `.video-edit/prompt-tests/<run-id>/<case-id>.json` 保存结果，整组结束再保存 `report.json`，均 create-only；中断保留已完成单例，旧记录不迁移覆写。报告记录原请求、素材哈希、作业与停点、简述和Prompt、实际模型调用、原问题/选项、ID或null、reason、source与recommendation_source、恢复阶段、失败/待答原因和无Wan提交证据。技术到Prompt不证明语义通过，独立语义通过也不证明成片验收。
@@ -115,7 +117,7 @@ sh "<ENTRY>" --project "<PROJECT>" prompt-tests --cases "<外部清单JSON>" \
 
 - 宿主命令开始/结束与模型调用使用各自的实际记录；现有日志不覆盖首条流水线日志前的全部活动，也不计真人作答时间，不能用一个 Python 顶层计时推算这些区间。
 - 新百炼记录的 `planning_calls.cached=true` 表示重放，`input_tokens`、`output_tokens` 与 `wall_ms` 均为 null；原响应中的 metrics 仅保留原调用证据，重放不追加 API 计费事件。旧记录即使含原耗时也不能累加为本次等待；本次调用结合 `model_start` / `model_end` 与本地引擎事件核对。
-- 已回答恢复复用已绑定的意图、RGB 目录与登记帧；已有帧不会再次通过 `inspect` 登记，但同轮仍可能重新解码原视频并重建证据拼图。将这部分本地处理与模型等待分开记录，不称零成本，不为此新增缓存。
+- 已回答恢复复用已绑定的意图、RGB 目录与登记帧；已有帧不会再次通过 `inspect` 登记，但同轮仍可能重新解码原视频、准备原生 PNG 列表并重建用户预览拼图。模型用图须核对有序 `images_sha256` 与逐图 checkpoint 绑定，不能仅凭预览 hash 复用响应。将这部分本地处理与模型等待分开记录，不称零成本或已改善，不为此新增缓存。
 - `engine_end.elapsed_seconds` 仅表示该命令区间；`wait` 可能同时含云轮询和下载，无法分离时标为组合耗时。总跨度不减去真人或云等待后冒称宿主浪费，收益只归因于同口径下减少的实际调用和宿主额外操作。
 
 退出码：0 正常完成（含 `PLANNED`），或 `run/analyze/resume` 返回 `NEEDS_USER_CHOICE`；3 为 `classify-intent` 待确认、`prompt-tests` 总报告返回 `NEEDS_USER_CHOICE`，以及既有配置待修状态；2 为停止或失败（含三组测试无待答且未全部完成）。配置待修码仍为 `CONFIG_REQUIRED/CONFIG_MIGRATION_REQUIRED/CONFIG_REPAIR_REQUIRED/LEGACY_REPAIR_APPROVAL_REQUIRED`，配置与硬错误退码不变。
@@ -185,6 +187,8 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 
 源视频完整真实 PTS 索引保留在 metadata。prepare 不再每秒预抽源帧，只先登记完整参考图帧，不再写旧 `pending_frame_batches` / `initial_batch_limit`。源 PNG 由后续编辑理解或 inspect 按需抽取并登记；这不等于不看原视频，理解阶段仍全量解码统计 RGB 分组，再选择源帧供模型阅读。RGB 相等只证明对应解码像素相等，不证明所有语义、动作或真实镜头已被理解。
 
+前置 `_panels` 不再先缩放至 960；每个实际采样源帧与完整参考图各按已登记工作素材的原生尺寸无损编码为独立 PNG，组成有序 `native_images`。每张图的独立索引、PNG 字节 hash、尺寸与原生坐标对应绑定，源图同时绑定真实 FrameID/PTS/时间元数据；静态参考图没有视频时间或 FrameID。`images_sha256` 绑定整个有序列表，模型不再接收原拼图；`image_path` 及其 hash 保留供用户预览，预览坐标不代替原生坐标。原生仅指当前工作素材的解码像素，既有原件到工作素材的格式适配不变；本实现不是图像增强，不恢复已丢失像素，不保证服务端零缩放或 `detail=high` 已被实际采用。
+
 `--target` 保留调用者传入的完整文本与空白，不自动读取整段聊天，不改写原话。
 
 ## 规划状态机
@@ -199,20 +203,20 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 **全流程作业（`run`）：**
 1. 新作业：`doctor --mode offline` → `prepare --mode <mode>` → 绑定 `plan.context.json`。规划阶段不跑 doctor(generate)、不跑 config-check、不读生成配置快照。
 2. 已有待答问题：重新展示或保持取消，不调模型。
-3. 编辑理解保留全量解码 RGB 分组；≤6 个 distinct RGB 组可用代表帧，其余按数值变化段选择简单源通常7张、复杂源最多16张源帧，另加完整参考图。百炼 qwen4-max 一次读取原话、源帧、参考图与实际答案，关闭推理，输出三状态编辑理解结果；没有额外观察、审核或内部纠错节点。数值采样不证明穷举全部镜头或动作。
-4. `NEEDS_EVIDENCE`：全作业最多补证一次，保留上次全部源帧，加一个真实时间点或原生裁剪及参考图，最多17张源帧。没有增量、额度已用或补证后仍看不清，以 `EVIDENCE_INSUFFICIENT` 停止，记录 `NO_PROGRESS`、`FOLLOWUP_USED` 或 `STILL_UNCLEAR` 及缺失事实，不扩大额度。
+3. 编辑理解保留全量解码 RGB 分组；≤6 个 distinct RGB 组可用代表帧，其余按数值变化段选择简单源通常7张、复杂源最多16张源帧，另加完整参考图。每个实际采样源帧与参考图分别无损编码为原生 PNG，以有序 `native_images` 发送，不送用户预览拼图。百炼 qwen4-max 一次读取原话、有序原生源图、参考图与实际答案，带图默认 `detail=high`，关闭推理，输出三状态编辑理解结果；没有额外观察、审核或内部纠错生产节点。模型、thinking、输出上限与数值采样规则不变；数值采样不证明穷举全部镜头或动作。
+4. `NEEDS_EVIDENCE`：全作业最多补证一次，保留上次全部源帧，加一个真实时间点或原生裁剪及参考图，最多17张源帧。补证产生新的有序原生图列表与 `images_sha256`，新增图按原生坐标绑定，原证据和冻结记录保留，不重写旧图或旧 hash。没有增量、额度已用或补证后仍看不清，以 `EVIDENCE_INSUFFICIENT` 停止，记录 `NO_PROGRESS`、`FOLLOWUP_USED` 或 `STILL_UNCLEAR` 及缺失事实，不扩大额度。
 5. `NEEDS_USER_CHOICE`：冻结具体业务问题和2–4个互斥选项，`run/analyze/resume` 正常返回退出码0。每个选项明确一个结果；基于原话限制与当前证据存在可行优选时恰好一个原选项 label 末尾带「（推荐）」，无可行优选不标记，推荐只供客户参考、不替客户选择，question / label / description 分工见 [agent-prompts.md](agent-prompts.md) 理解节点的模型协议段；操作变化不扩散到未改变的静态持握阶段；非READY的 applied_option_id 为null。回答后在同一证据上读取截至当前问题的答案前缀，READY的应用ID须匹配最后实际答案。每轮最多两个业务问题，仍不明确以 `TARGET_UNRESOLVED` 停止。
 6. 百炼严格响应、身份、非法理解输出、答案未执行及冻结绑定失败直接 `STOPPED` 硬停，不写 pending 问题，不进入重新分析/取消。例如理解回复 `{"status":"READY","status":"READY"}` 返回 `VISION_PROTOCOL_ERROR`，一次理解后停止，choice_kind 为 null。理解阶段的 `VISION_TIMEOUT` 和其他未列入硬停集合的可恢复技术异常，才沿既有 `PLANNING_FAILED` 重新分析/取消，同作业最多三轮；原答案前缀、轮次与补证额度规则不变。意图/测试调用失败不进入理解技术恢复。
 7. READY有多个候选且原话未指定、当前答案未被应用时，程序转为原实体选择问题，不因答案非空跳过；通过合同、实际帧引用、答案应用与冻结绑定校验后直接保存理解结果，再确定性编译新 `video-edit/2.2` Plan与Prompt，不增加模型审核。结构合法不等于语义通过，测试和成片验收另行核对。
 8. `PLAN_ONLY` 到Prompt返回；`GENERATE` 继续原生成与交付流程。
 
-无补问或补证时通常两次生产模型调用（意图 + 编辑理解），Prompt编译不调用模型。证据版本 `v2-evidence/2`，规划身份 `grounded-edit-contract/38`。旧未完成规划不能混用新身份，原计划、问题与答案不迁移或覆写。
+无补问或补证时通常两次生产模型调用（意图 + 编辑理解），Prompt编译不调用模型。证据版本 `v2-evidence/3`，规划身份 `grounded-edit-contract/42`，`_SAMPLING` 新增 `image_transport='native_png_list/1'`，数值采样规则不变。旧未完成规划沿身份守卫拒绝混用；旧证据、计划、Prompt、问题、答案及 hash 不迁移或覆写，不清缓存绕过。
 
 `plan.json` 已存在且已绑定时直接校验后返回，不重复调模型；已进入生成承诺的作业只恢复冻结计划。每次模型调用（含缓存重放）都把 `{key, model, input_tokens, output_tokens, wall_ms, cached}` 记入结果的 `planning_calls`。
 
 ## 问题与回答
 
-- 问题冻结在任务 `v2/pending-choice-<n>.json`：kind `EDIT_CHOICE`、reason_code `TARGET_AMBIGUOUS`、question（模型原文或程序固定文字）、程序编号的 `option_1..option_k` 加「取消」、模型看过的证据图路径与哈希、planning_attempt、request_ref、task_id。
+- 问题冻结在任务 `v2/pending-choice-<n>.json`：kind `EDIT_CHOICE`、reason_code `TARGET_AMBIGUOUS`、question（模型原文或程序固定文字）、程序编号的 `option_1..option_k` 加「取消」、用户预览拼图路径与哈希、对应有序 `native_images` 及 `images_sha256` 的证据绑定、planning_attempt、request_ref、task_id。
 - 程序生成的同类实体问题：question 固定为「原话可能指画面中的多个物体，系统不能替你决定。请选择要修改的对象。」；每个实体一项，label 取实体描述，description 为「只修改这一个，其余保持不变」；实体为 2–3 个时追加一项，label「以上全部一起修改」，description「同时修改上面列出的全部对象」。冻结、编号、回答与每轮 2 问上限与模型自己提的问题完全相同；已有答案先重放原问题，再在同一证据上携带截至当前问题的冻结答案前缀做受约束理解。只有当前 `applied` 已核对执行答案（READY 的 `applied_option_id` 与当前最后回答一致）才不重复补问同一选择，不能仅因 `user_answers` 非空就免问。
 - 回答冻结在 `v2/user-choice-<n>.json`（版本 `video-edit-user-choice/2`，含问题文件哈希），绑定 checkpoint。只能选择一个选项 ID；允许选择明确列出的组合选项（包括已列出的「以上全部一起修改」），仍不支持多个 ID 或隐式全选。
 - 相同回答幂等；不同回答 `CHOICE_CONFLICT`；不在选项内 `CHOICE_INVALID`；没有待答问题 `CHOICE_NOT_PENDING`。三者都硬停且不写文件。
@@ -221,7 +225,7 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 
 ## 缓存与冻结文件
 
-作业目录 `<PROJECT>/.video-edit/pipelines/<request_ref>`，核心任务目录 `<PROJECT>/.video-edit/tasks/<task_id>`。checkpoint 逐项绑定产物哈希，`spec.json` 冻结输入与参数。
+作业目录 `<PROJECT>/.video-edit/pipelines/<request_ref>`，核心任务目录 `<PROJECT>/.video-edit/tasks/<task_id>`。checkpoint 逐项绑定产物哈希，`spec.json` 冻结输入与参数。还绑定每张独立原生 PNG 的字节 hash，以及整个有序 `native_images` 列表的 `images_sha256`；逐图索引、来源、FrameID/PTS 与原生坐标纳入证据身份。重放须核对全部逐图 checkpoint 绑定、文件字节与列表顺序。原拼图路径/hash 只绑定用户预览，不能以预览 hash 相同代替模型用图完整性。
 
 | 文件 | 内容 |
 |---|---|
@@ -232,11 +236,11 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 | `edit-intent.json` | 意图分类结果，绑定原文、模型、指令、schema、调用参数及 LLM 配置指纹 |
 | `confirmed-plan.json` | 已确认 Plan 快照（generate 时由 `confirmed_plan.load_confirmed_analysis` 核验生成） |
 | `generate-association.json` | 生成关联记录（create-only），绑定分析 ID、Plan/Prompt hash、配置/策略指纹 |
-| `v2/planning-context.json` | 编辑理解身份：版本 `grounded-edit-contract/38`、role、model、model_verification、config_fingerprint、parameters、max_output_tokens、schema_hash、instruction_hash、evidence_sampling |
-| `v2/<key>.json` | 单次理解调用的响应、metrics、input_binding 与证据；重放核对角色、payload/指令/schema/参数/证据哈希、模型身份及附图未变 |
+| `v2/planning-context.json` | 编辑理解身份：版本 `grounded-edit-contract/42`、role、model、model_verification、config_fingerprint、parameters、max_output_tokens、schema_hash、instruction_hash、evidence_sampling；`_SAMPLING` 纳入 `image_transport='native_png_list/1'` |
+| `v2/<key>.json` | 单次理解调用的响应、metrics、input_binding 与证据；证据含有序 `native_images` 及 `images_sha256`，重放核对角色、payload/指令/schema/参数/证据哈希、模型身份、图序、逐图元数据和每张 PNG 的 checkpoint 绑定与实际字节 |
 | `v2/planning-followup.json` | create-only 的补证额度占用记录，重新分析不重置 |
-| `v2/pending-choice-<n>.json` / `v2/user-choice-<n>.json` | 问题与回答 |
-| `v2/plan-r1.json` / `v2/edit-plan-binding-r1.json` | 规划结果与绑定（Plan 哈希、证据图哈希、身份哈希、回答、是否补证、模型身份） |
+| `v2/pending-choice-<n>.json` / `v2/user-choice-<n>.json` | 问题与回答；绑定对应有序原生图证据，拼图路径/hash 仅作用户预览 |
+| `v2/plan-r1.json` / `v2/edit-plan-binding-r1.json` | 规划结果与绑定（Plan 哈希、整个有序原生图 `images_sha256`、用户预览拼图哈希、身份哈希、回答、是否补证、模型身份）；每张 PNG 另须有 checkpoint 绑定 |
 | 任务 `plan.context.json` | create-only，含 `mode` 与原话，是低层命令的模式权威 |
 | 任务 `plan.json` / `plans/vN.json` | 新计划为 `video-edit/2.2`；旧 `video-edit/2.1` 只读冻结校验，不重编 |
 | 任务 `config.snapshot.json` | create-only 生成配置快照，只在生成点由 `config-check --task` 写入并绑定 |
@@ -244,7 +248,7 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 | 任务 `generation-intent.json` / `submission.json` | 永久提交意图与供应商回执 |
 | `v2/submit-intent-<n>.json` / `v2/submit-preflight-failure-<n>.json` | 外层提交尝试与确定未提交的本地预检关闭记录 |
 
-新 `bailian-response-exact/1` 模型身份包含 `config_fingerprint`、`requested_model`、`declared_model`、`response_id`、`request_binding` 与 `request_fingerprint`；请求绑定包含 role 及 payload、instruction、schema、parameters、evidence 的 SHA-256。请求/返回模型须精确一致，配置与请求指纹须匹配。旧 `assistant-model-exact/2` 按原 configured/declared/actual_models 与完整性标记纯只读核验，不补造新响应身份。
+新 `bailian-response-exact/1` 模型身份包含 `config_fingerprint`、`requested_model`、`declared_model`、`response_id`、`request_binding` 与 `request_fingerprint`；请求绑定包含 role 及 payload、instruction、schema、parameters、evidence 的 SHA-256；evidence 身份纳入整个有序图列表的 `images_sha256` 与逐图索引/来源/原生坐标/源 FrameID/PTS/hash，不用用户预览拼图 hash 代替。请求/返回模型须精确一致，配置与请求指纹须匹配。旧 `assistant-model-exact/2` 按原 configured/declared/actual_models 与完整性标记纯只读核验，不补造新响应身份。
 
 模型或指令变化不得静默复用旧意见：身份不一致报 `PLANNING_CACHE_MISMATCH`。缓存或已冻结文件被改动是 `EVIDENCE_BINDING_MISMATCH` / `ARTIFACT_MISMATCH` 硬停；新鲜百炼严格响应、理解输出或答案校验不通过也硬停，不追加修正调用或以 pending 问题替代。独立实验用新的 project/request-ref，保留旧目录不覆盖。
 
@@ -319,6 +323,7 @@ normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用�
 | `CHOICE_INVALID` / `CHOICE_CONFLICT` / `CHOICE_NOT_PENDING` | 回答不在选项内、与已记录回答冲突、没有待答问题 | 硬停，不写文件 |
 | `VISION_MODEL_MISMATCH` | 百炼响应声明模型与冻结请求模型不符，或新身份绑定失效；旧 assistant-model-exact/2 仅按原版本纯只读验证 | 硬停，新鲜与缓存输出均不改为提问 |
 | `VISION_PROTOCOL_ERROR` / `VISION_OUTPUT_LIMIT` / `VISION_API_FAILED` | 百炼严格响应非法、输出超限或 API 调用失败 | 硬停，不规整、兜底或自动重试 |
+| `VISION_INPUT_INVALID` / `VISION_INPUT_LIMIT` | 原生 PNG 无效、单图超过 8 MiB、像素或请求文字超限 | 理解阶段硬停，保留冻结记录；不通过重复分析缩图、删帧或提高上限 |
 | `VISION_TIMEOUT` / `VISION_UNAVAILABLE` | 总调用时限耗尽或既有可恢复技术异常 | 理解阶段可走原 PLANNING_FAILED 三轮恢复；意图/测试调用直接失败 |
 | `INTENT_PROTOCOL_ERROR` / `INTENT_BINDING_MISMATCH` | 意图分类协议失败或绑定不一致 | 硬停，不默认放行 |
 | `SCHEMA_INVALID` | 流水线内合同或 Plan 组装不符合 schema | 理解内未列硬停的组装异常按原技术恢复；编译/发布异常直接停止，不据此改写冻结事实 |

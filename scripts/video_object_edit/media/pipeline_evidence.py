@@ -1,4 +1,4 @@
-"""Hash-bound, preview-only V2 evidence for one model image attachment.
+"""Hash-bound native V2 visual evidence with a compact preview.
 
 Only the supplied engine callback registers missing frames. This module never
 writes a manifest, confirms action alignment, or supplies native repair donors.
@@ -34,7 +34,7 @@ _RESERVED = {'engine', 'assets', 'frames', 'runs', 'manifest.json', '.lock',
              'state.json', 'plan.json', 'config.snapshot.json', 'ledger.json',
              'inspect.json', 'repair.json'}
 _PNG = b'\x89PNG\r\n\x1a\n'
-_VERSION = 'v2-evidence/2'
+_VERSION = 'v2-evidence/3'
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -520,19 +520,21 @@ def _panels(task, manifest, infos, specs):
         item['pixel_source'] = pixel_source
         item['elapsed_seconds'] = (float(Fraction(pts - info['origin_pts']) * Fraction(*info['time_base']))
                                    if pts is not None else None)
-        scale = min(1.0, 960 / max(image.shape[:2]))
-        if scale < 1:
-            image = cv2.resize(image, (max(1, round(image.shape[1] * scale)),
-                                       max(1, round(image.shape[0] * scale))),
-                               interpolation=cv2.INTER_AREA)
         item['mapping'] = {'native_rect': native_rect, 'mosaic_rect': None,
-                           'scale': [image.shape[1] / (native_rect[2] - native_rect[0]),
-                                     image.shape[0] / (native_rect[3] - native_rect[1])],
-                           'panel_resize_scale': scale,
+                           'scale': [1.0, 1.0],
+                           'panel_resize_scale': 1.0,
                            'coordinates': 'half-open pixel bounds; native to mosaic'}
         panels.append(image)
         frames.append(item)
     return panels, frames
+
+
+def _native_png(panel: np.ndarray) -> bytes:
+    ok, encoded = cv2.imencode('.png', cv2.cvtColor(panel, cv2.COLOR_RGB2BGR),
+                              [cv2.IMWRITE_PNG_COMPRESSION, 3])
+    if not ok:
+        raise ValueError('native evidence PNG encode failed')
+    return encoded.tobytes()
 
 
 def _context(manifest, infos):
@@ -611,7 +613,7 @@ def _check_output_binding(package, directory):
             raise VideoEditError('UNSAFE_PATH', 'evidence package must remain private (0700)')
 
 
-def _publication(package, task, image, result, *, logger, emit_ready):
+def _publication(package, task, image, result, *, native_pngs: list[bytes], logger, emit_ready):
     """Create-only publish under an exclusive lock held across every callback.
 
     Different input hashes have independent package inodes; same-input writers
@@ -624,6 +626,8 @@ def _publication(package, task, image, result, *, logger, emit_ready):
             raise VideoEditError('UNSAFE_PATH', 'evidence package must be private (0700)')
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
+            for image_index, native_png in enumerate(native_pngs):
+                _publish(fd, f'native-{image_index:03d}.png', native_png)
             _publish(fd, 'image.png', image)
             _publish(fd, 'metadata.json', _json(result))
             _check_output_binding(package, fd)
@@ -639,7 +643,7 @@ def build_evidence(task: Path, role: str, output_dir: Path, *,
                    engine_run: Callable[[list[str]], dict], max_frames: int = 8,
                    workers: int = 2, requests: list[dict] | None = None, logger=None,
                    sampling: dict | None = None) -> dict:
-    """Return one immutable PNG plus FrameID-bound mappings and honest coverage.
+    """Return immutable native PNGs, a compact preview and FrameID-bound coverage.
 
     Invalid arguments raise ValueError; existing state/media boundary errors
     propagate. Explicit request/reference overflow raises NEEDS_EVIDENCE.
@@ -647,7 +651,8 @@ def build_evidence(task: Path, role: str, output_dir: Path, *,
     video endpoints when spare budget fits them, never evicting explicit requests.
     Still reference pts=0 is an input sentinel only: full requests are redundant,
     regions crop the native image without video time or a FrameID. Video crops
-    are decoded at the exact registered PTS, for preview only.
+    are decoded at the exact registered PTS without resizing; only the preview
+    mosaic has display-scaled mappings.
     """
     if role not in _ROLES or type(max_frames) is not int or max_frames <= 0:
         raise ValueError('invalid evidence role or max_frames')
@@ -700,21 +705,29 @@ def build_evidence(task: Path, role: str, output_dir: Path, *,
             'omitted_segments': sum(not segment['sampled_pts'] for segment in segments)}
         coverage['mode'] = 'visual_change_overview'
     panels, frames = _panels(task, current, infos, specs)
+    native_pngs = [_native_png(panel) for panel in panels]
+    native_images = [{'image_index': image_index, 'image_sha256': _sha(native_png),
+                      'image_size': _png_size(native_png)}
+                     for image_index, native_png in enumerate(native_pngs)]
     image = _mosaic_compact(panels, frames)
     bindings = {'schema_version': _VERSION, 'role': role, 'max_frames': max_frames,
-                'image_size': _png_size(image),
+                'image_size': _png_size(image), 'native_images': native_images,
+                'images_sha256': state.fingerprint([item['image_sha256'] for item in native_images]),
                 'context': context, 'coverage': coverage, 'frames': frames}
     input_hash = _sha(_json(bindings))
     package = output_dir / ('evidence-' + input_hash)
     result = {**bindings, 'input_sha256': input_hash, 'image_path': str(package / 'image.png'),
-              'image_sha256': _sha(image), 'metadata_path': str(package / 'metadata.json')}
+              'image_sha256': _sha(image), 'metadata_path': str(package / 'metadata.json'),
+              'native_images': [{**item, 'image_path': str(package / f"native-{item['image_index']:03d}.png")}
+                                for item in native_images]}
     # Recheck all inputs after native decoding and before publishing artifacts.
     for info in infos.values():
         if state.hash_file(info['path']) != info['asset']['sha256']:
             raise VideoEditError('ARTIFACT_MISMATCH', 'input bytes changed during decoding')
     return _publication(
-        package, task, image, result, logger=logger,
+        package, task, image, result, native_pngs=native_pngs, logger=logger,
         emit_ready=lambda: emit('evidence_ready', input_sha256=input_hash,
+                                images_sha256=result['images_sha256'],
                                 image_sha256=result['image_sha256'],
                                 image_path=result['image_path'], frame_count=len(frames),
                                 coverage=coverage['status']))

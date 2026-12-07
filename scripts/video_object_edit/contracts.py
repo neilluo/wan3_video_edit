@@ -341,10 +341,16 @@ def _validated_contract(contract: dict) -> EditContract:
 def compile_generation_prompt(contract: dict) -> str:
     """Render a validated edit contract as one deterministic Chinese paragraph."""
     value = _validated_contract(contract)
-    parts = [
-        _sentence(f'编辑视频1，仅将{_phrase(value.target_description)}替换为图1中的{_phrase(value.replacement_description)}'),
-        _sentence(value.reference_usage),
-    ]
+    if value.target_scope == 'group':
+        parts = [
+            _sentence(f'编辑视频1，仅按下述方案编辑{_phrase(value.target_description)}，各对象的具体操作以下述允许改动与目标状态为准'),
+            _sentence(f'参考替换对象为图1中的{_phrase(value.replacement_description)}'),
+        ]
+    else:
+        parts = [
+            _sentence(f'编辑视频1，仅将{_phrase(value.target_description)}替换为图1中的{_phrase(value.replacement_description)}'),
+        ]
+    parts.append(_sentence(value.reference_usage))
     parts.append(_sentence('允许的改动仅限于：' + '；'.join(_phrase(change) for change in value.allowed_changes)))
     parts.append(_sentence('替换后的状态与动作：' + _phrase(value.target_state)))
     parts.extend(_sentence(requirement) for requirement in value.preserve_requirements)
@@ -366,11 +372,12 @@ def compile_generation_prompt(contract: dict) -> str:
 def render_edit_brief(contract: dict) -> str:
     value = _validated_contract(contract)
     scope = {'object': '单个对象', 'component': '对象的一部分', 'group': '一组对象'}[value.target_scope]
+    appearance_label = '参考替换外观' if value.target_scope == 'group' else '替换后外观'
     return '\n'.join([
         f'修改对象（{scope}）：{value.target_description}',
         f'判断依据：{value.identity_basis}',
         f'参考图用法：{value.reference_usage}',
-        f'替换后外观：{value.replacement_description}',
+        f'{appearance_label}：{value.replacement_description}',
         f'源状态（仅供核对）：{value.source_state}',
         f'目标状态：{value.target_state}',
         f'允许改动：{"；".join(value.allowed_changes)}',

@@ -11,6 +11,7 @@ import math
 import os
 import re
 import sys
+import struct
 import time
 
 from video_object_edit.adapters.model_client import ModelRequest, ModelResult
@@ -444,7 +445,8 @@ class BailianClient:
         metrics = {'configured_model': self.model, 'max_output_tokens': expected['output_limit'],
                    'http_wall_ms': None, 'request_id': None, 'response_id': None,
                    'input_tokens': None, 'output_tokens': None, 'total_tokens': None,
-                   'cache_tokens': None, 'thinking_tokens': None}
+                   'cache_tokens': None, 'thinking_tokens': None,
+                   'image_count': 0, 'image_bytes': 0, 'image_bytes_per_image': [], 'image_base64_bytes': 0}
         succeeded = False
         try:
             if request.parameters != expected or not request.instructions or not isinstance(request.output_schema, dict):
@@ -456,15 +458,35 @@ class BailianClient:
             _remaining(deadline)
             if len(text) + len(request.instructions) > 32000:
                 _fail('VISION_INPUT_LIMIT')
-            content = [{'type': 'text', 'text': text}]
-            if request.image is not None:
-                if (not request.image or len(request.image) > 8 * 1024 * 1024
-                        or hashlib.sha256(request.image).hexdigest() != request.evidence_sha256):
-                    _fail('EVIDENCE_BINDING_MISMATCH')
-                content.append({'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' +
-                                base64.b64encode(request.image).decode('ascii')}})
-            elif request.evidence_sha256 is not None:
+            if not isinstance(request.images, tuple):
+                _fail('VISION_INPUT_INVALID')
+            hashes = []
+            for image in request.images:
+                if not isinstance(image, bytes) or len(image) < 33:
+                    _fail('VISION_INPUT_INVALID')
+                if len(image) > 8 * 1024 * 1024:
+                    _fail('VISION_INPUT_LIMIT')
+                if not image.startswith(b'\x89PNG\r\n\x1a\n') or image[12:16] != b'IHDR':
+                    _fail('VISION_INPUT_INVALID')
+                width, height = struct.unpack('>II', image[16:24])
+                if not width or not height or width * height > 32 * 1024 * 1024:
+                    _fail('VISION_INPUT_LIMIT')
+                import cv2
+                import numpy as np
+                decoded = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if decoded is None or list(decoded.shape[:2][::-1]) != [width, height]:
+                    _fail('VISION_INPUT_INVALID')
+                hashes.append(hashlib.sha256(image).hexdigest())
+                _remaining(deadline)
+            if ((state.fingerprint(hashes) if hashes else None) != request.evidence_sha256):
                 _fail('EVIDENCE_BINDING_MISMATCH')
+            metrics.update(image_count=len(request.images), image_bytes=sum(map(len, request.images)),
+                           image_bytes_per_image=[len(image) for image in request.images])
+            content = [{'type': 'text', 'text': text}]
+            for image in request.images:
+                encoded = base64.b64encode(image).decode('ascii')
+                metrics['image_base64_bytes'] += len(encoded)
+                content.append({'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + encoded}})
             _remaining(deadline)
             fmt = {'type': 'json_schema', 'json_schema': {'name': request.role, 'strict': True,
                                                         'schema': request.output_schema}}

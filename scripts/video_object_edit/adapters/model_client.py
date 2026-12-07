@@ -14,7 +14,7 @@ class ModelRequest:
     payload: dict
     output_schema: dict
     parameters: dict
-    image: bytes | None = None
+    images: tuple[bytes, ...] = ()
     evidence_sha256: str | None = None
 
     def binding(self):
