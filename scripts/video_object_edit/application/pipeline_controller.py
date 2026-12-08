@@ -142,7 +142,7 @@ class PipelineController:
                   'edit_brief': plan.get('edit_brief'), 'prompt_draft': plan.get('prompt'),
                   'user_answers': answers, 'planning_calls': self.planning_calls,
                   'video': None, 'acceptance': 'PENDING',
-                  'message': '只看 Prompt：已生成编辑理解和 Wan3 Prompt 草稿；未上传、未提交、未生成视频。'}
+                  'message': '只看 Prompt：已生成编辑理解和视频编辑 Prompt 草稿；未上传、未提交、未生成视频。'}
         result.update(self.journal.fields())
         return result
 

@@ -65,7 +65,7 @@
 | 生成 | `generation_stage.GenerationService`；供应商任务 / 下载视频 | 现有授权、同快照冻结、至多一次提交、等待下载 |
 | 交付 | `delivery_stage.DeliveryService`；技术交付回执 | 音频封装与本地技术校验 |
 
-素材准备先保存 `source_input` / `reference_input` 原件，再制作 `source` / `reference` 工作素材。normalizer 严格校验后输出 metadata，prepare 直接复用，不再次 probe；兼容原生视频复用同次输入探测事实完成 source 域严格校验，转码 / 重封装后的输出仍独立 probe，不把原始输入接受条件当作工作素材条件。内部域仍为 MP4/H.264 与不透明 JPEG/PNG；源工作视频满足 source 域 1–15 秒、16–60fps 与既有尺寸、旋转、SAR、色彩要求。源完整真实 PTS 索引保留在 metadata，prepare 只先登记完整参考图帧，不每秒预抽源 PNG，不写旧 `pending_frame_batches` / `initial_batch_limit`；后续理解或 inspect 按需登记源帧。
+素材准备先保存 `source_input` / `reference_input` 原件，再制作 `source` / `reference` 工作素材。normalizer 严格校验后输出 metadata，prepare 直接复用，不再次 probe；兼容原生视频复用同次输入探测事实完成 source 域严格校验，转码 / 重封装后的输出仍独立 probe，不把原始输入接受条件当作工作素材条件。内部域仍为 MP4/H.264 与不透明 JPEG/PNG；本地 source 域为1–45秒、16–60fps与既有尺寸、旋转、SAR、色彩要求；生成前按模型检查，Wan3仍为1–15秒/16–60fps，HappyWan为2–45秒/24–60fps。源完整真实 PTS 索引保留在 metadata，prepare 只先登记完整参考图帧，不每秒预抽源 PNG，不写旧 `pending_frame_batches` / `initial_batch_limit`；后续理解或 inspect 按需登记源帧。
 
 授权校验绑定工作素材 hash；原件与工作素材字节不同时，按 `input_provenance` 核对冻结的准备记录及两端实际文件，不要求转换前后 hash 相等。生成授权与视觉外发共用这一来源校验，仍分别保留各自的许可边界。
 
@@ -109,12 +109,12 @@ JobStore.state 是 checkpoint 的可变上下文，不是另一份权威记录�
 | 任务 `plan.json` / `plans/vN.json` | 当前发布索引与不可覆盖修订；新 Plan 为 `video-edit/2.2`，旧 2.1 仅由冻结 schema 只读兼容，不重跑理解或编译；存储发布维护索引，Wan 沿任务 state.plan_ref 读取原修订与 Prompt；提交后不能换 Plan |
 | 作业 `llm-config.json` | 聊天有效配置与源字节 hash、参数和指纹，create-only 并绑定 checkpoint；续跑不重新按项目配置换模，与生成配置分开 |
 | 作业 `confirmed-plan.json` | 生成侧独立来源快照；新百炼分析的 LLM 配置指纹与响应身份在来源中核验，旧已发布 Plan 不补新配置；恢复读取它，不依赖原分析目录，不重新编译 Prompt |
-| 项目 `config.toml` / 作业 `generation-config.json` | 前者是新作业选路来源，后者冻结同一 ValidatedConfig；已提交恢复不改用项目当前配置 |
+| 项目 `config.toml` / 作业 `generation-config.json` | 前者可编辑，作为新作业模型选路来源；后者冻结同一 ValidatedConfig，绑定后不回读项目配置源，已提交恢复不按新目录版本重新派生旧快照 |
 | 任务 `config.snapshot.json` / `request-binding.json` | 任务有效配置与请求、素材、Plan、能力绑定；冻结和提交前各自复核，不合并安全时点 |
 
 LLM 源配置与冻结记录分别为项目 `.video-edit/llm.toml` 与作业 `llm-config.json`，由现有 configuration 安全读取与非写入预检，冻结模型、空间、端点、环境变量名、源字节 hash 和输出参数；聊天配置规则（模型、区域、workspace/端点、环境变量名与三角色参数）归 `adapters/bailian.normalize_bailian_config`。`precheck-model` 与真实 `call` 共用同一只读预检守卫，只报告配置、依赖与凭据存在性，不联网、不读 Key 值。Key 值与其 hash 不持久化。当前只接受 `qwen4-max`；意图、理解与测试推荐共享该作业配置，不提供任意换模或 CLI 参数覆盖。角色指令归具体阶段/测试所有者，组合调用 ModelClient（`call`/`precheck`）；唯一在线实现 bailian，历史身份核验归无 SDK/cv2/numpy 依赖的 model_identity。新身份 `bailian-response-exact/1` 绑定请求/响应模型、响应 ID、配置与完整请求指纹，不伪造旧 actual_models。旧未完成 Qoder 推理明确拒绝，旧已完成冻结事实仍离线读取。新外发收件人为 bailian，旧 qoder-only 许可不能换名复用。参数/格式支持和视觉语义仍待真实授权验证，开发模拟不替代验收。
 
-Wan 的真实 HTTP/OSS 由 bailian_video 承担：各自校验上传、异步 POST、查询、结果下载的端点、响应和超时。wan 保留永久提交意图、任务锁、冻结与持久化对账，不将视频提交放进聊天 SDK 或重试链；现有 config.toml 模板和能力目录未修改，生成哈希语义不变。
+Wan 的真实 HTTP/OSS 由 bailian_video 承担：各自校验上传、异步 POST、查询、结果下载的端点、响应和超时。wan 保留永久提交意图、任务锁、冻结与持久化对账，不将视频提交放进聊天 SDK 或重试链；同一 config.toml 的模型选择映射为 Wan3 / HappyWan 两类具体参数规则，默认 HappyWan Prime、auto 保持不变。新配置预检不受项目历史迁移报告门禁约束；冻结请求仍绑定完整能力目录哈希，目录升级可能阻断旧未提交冻结请求，不重冻旧记录。已提交等待只核验原快照、凭据和可信端点，不按新目录版本重验。
 
 三个日志组件也不是可任选删除的重复层：
 

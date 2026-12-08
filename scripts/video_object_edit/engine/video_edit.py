@@ -93,10 +93,9 @@ def _project_config(args):
     return project, resolve_generation_config(project, getattr(args, 'config', None))
 
 
-def _config_snapshot(task, snapshot: dict, *, validated: ValidatedConfig) -> None:
+def _config_snapshot(task, snapshot: dict, *, validated: ValidatedConfig, bound_record=None) -> None:
     """Bind the exact validated snapshot and record; never rederive task fields."""
-    from video_object_edit.engine.configuration import (_config_fingerprint, validated_config_from_dict,
-                                                         verify_config_source)
+    from video_object_edit.engine.configuration import _config_fingerprint, validated_config_from_dict
     checked = validated_config_from_dict(validated.to_dict())
     if _config_fingerprint(snapshot) != checked.fingerprint:
         _error('CONFIG_SNAPSHOT_MISMATCH', '任务快照与生成配置绑定记录指纹不同', 3)
@@ -111,7 +110,23 @@ def _config_snapshot(task, snapshot: dict, *, validated: ValidatedConfig) -> Non
             if existing == snapshot and existing_record == record:
                 return  # Frozen evidence is idempotent even if the source later changes.
             _error('CONFIG_SNAPSHOT_MISMATCH', '任务里已有不同或不完整的生成配置绑定记录', 3)
-        verify_config_source(checked)
+        bound = False
+        if bound_record is not None:
+            from video_object_edit.engine.configuration import _config_path
+            record_path = _config_path(bound_record)
+            project = Path(task).parents[2]
+            if (record_path.parent.parent == project / '.video-edit' / 'pipelines'
+                    and record_path.name in ('generation-config.json', 'revised-generation-config.json')):
+                # The parent pipeline holds its job lock while waiting for this subprocess.
+                checkpoint = state._read_json(str(record_path.parent), 'checkpoint.json')
+                if (isinstance(checkpoint, dict) and checkpoint.get('task_path') == str(task)
+                        and isinstance(checkpoint.get('artifacts'), dict)):
+                    original, digest = state._read_json(str(record_path.parent), record_path.name, with_hash=True)
+                    bound = (checkpoint['artifacts'].get(str(record_path.relative_to(project))) == digest
+                             and original == record)
+        if not bound:
+            from video_object_edit.engine.configuration import verify_config_source
+            verify_config_source(checked)
         _write(task, 'config.snapshot.json', snapshot, create_only=True)
         _write(task, 'generation-config.json', record, create_only=True)
 
@@ -134,7 +149,8 @@ def _doctor(args):
     snapshot_path = getattr(args, 'config_snapshot', None)
     if args.mode == 'generate':
         from video_object_edit.engine.configuration import (_capability_document, _config_bytes, _config_json,
-                                                             _config_path, _configuration_readiness, _normalized_snapshot)
+                                                             _config_path, _configuration_readiness,
+                                                             validate_frozen_generation_snapshot)
         if snapshot_path is not None:
             if getattr(args, 'config', None) or getattr(args, 'validated_config', None) or _overrides(args):
                 _error('INVALID_ARGUMENT', '已冻结快照不能与其他配置或覆盖参数混用')
@@ -142,7 +158,8 @@ def _doctor(args):
             if path.name != 'config.snapshot.json' or not path.parent.is_relative_to(project / '.video-edit' / 'tasks'):
                 _error('UNSAFE_PATH', '凭据恢复只接受本项目任务里的已冻结配置快照')
             document, _ = _capability_document()
-            snapshot = _normalized_snapshot(_config_json(_config_bytes(path)), document)
+            snapshot = validate_frozen_generation_snapshot(_config_json(_config_bytes(path)))
+            _module('video_object_edit.adapters.wan')._endpoint(snapshot, document)
             config_source = str(path)
         else:
             validated = _validated_argument(args)
@@ -470,8 +487,11 @@ def _config_check(args) -> dict:
         validated = _validated_argument(args)
         if validated is None:
             validated = resolve_generation_config(_selection_project(args), getattr(args, 'config', None))
+            from video_object_edit.engine.configuration import verify_config_source
+            verify_config_source(validated)
     if task is not None:
-        _config_snapshot(task, validated.snapshot, validated=validated)
+        _config_snapshot(task, validated.snapshot, validated=validated,
+                         bound_record=getattr(args, 'validated_config', None))
     wan = _module('video_object_edit.adapters.wan')
     selection = ('model', 'region', 'endpoint_profile') + wan.PARAMETERS
     snapshot = validated.snapshot

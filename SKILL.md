@@ -1,6 +1,6 @@
 ---
 name: video-object-edit-v2
-description: 用户提供原视频、参考图和目标描述，要求替换可见对象、组件或对象组合并保留其余场景、动作和遮挡时使用；也用于只要中文 Wan3 Prompt 草稿、不生成视频的场景。
+description: 用户提供原视频、参考图和目标描述，要求替换可见对象、组件或对象组合并保留其余场景、动作和遮挡时使用；也用于只要中文视频编辑 Prompt 草稿、不生成视频的场景。
 ---
 
 # video-object-edit-v2
@@ -63,7 +63,7 @@ sh "<已安装Skill目录>/scripts/video_pipeline.sh" --project "<生成回执pr
 
 原始素材在首次准备阶段绑定（`analysis-materials.json`，create-only），绑定后不可变。新任务先保存 `source_input` / `reference_input` 原件，再自动制作并登记 `source` / `reference` 工作素材；`input_provenance` 记录原件哈希、转换方式和视频时间来源。已兼容素材不转码，H.264 容器优先只换封装；透明图自动白底展平。主流 MP4、MOV/M4V、MKV、WebM、AVI 和 JPEG、PNG、WebP、BMP、TIFF、静态 GIF、HEIC/HEIF 按本机既有解码能力处理，仅接受自包含的实际媒体容器；损坏、动图多帧、HDR、无法保留时序的 VFR、多主视频流或超出实际资源域时明确停止，不静默裁剪或安装依赖。正常格式适配不需要用户作工程选择。
 
-工作素材仍限于实际 MP4/H.264 与不透明 JPEG/PNG；源工作视频必须满足 source 域 1–15 秒、16–60fps 及既有尺寸、旋转、SAR 与色彩要求。normalizer 严格校验后输出 metadata，prepare 直接复用，不再次 probe。prepare 保留源真实 PTS 索引，只先登记完整参考图帧，不每秒预抽源帧；源 PNG 由后续理解或 inspect 按需登记，不等于不看原视频。
+工作素材仍限于实际 MP4/H.264 与不透明 JPEG/PNG；本地 source 域允许 1–45 秒、16–60fps，生成前再按所选模型检查：Wan3 为 1–15 秒、16–60fps，HappyWan 为 2–45 秒、24–60fps；既有尺寸、旋转、SAR、色彩、视频100MiB与图像20MiB要求保持。normalizer 严格校验后输出 metadata，prepare 直接复用，不再次 probe。prepare 保留源真实 PTS 索引，只先登记完整参考图帧，不每秒预抽源帧；源 PNG 由后续理解或 inspect 按需登记，不等于不看原视频。
 
 后续 `resume` 不需重复传素材；传入时仍须与原始绑定一致。`ConfirmedPlan` 核验原件来源后冻结实际工作路径与哈希，生成复用工作素材而非重新转换原件。
 
@@ -137,11 +137,17 @@ sh "<已安装Skill目录>/scripts/video_pipeline.sh" --project "<生成回执pr
 
 ## 只看 Prompt 与生成
 
-`analyze --until prompt` 或 `run --plan-only` 成功返回 `phase=PLANNED`、`mode=PLAN_ONLY`、`edit_brief`（中文编辑简述）、`prompt_draft`（中文 Wan3 Prompt 草稿）、`user_answers`、`planning_calls`、`video=null`、`acceptance=PENDING`，退出码 0。全程不检查 Wan 生成配置与密钥，不冻结请求、不向 Wan 上传素材、不提交、不生成视频；百炼调用仍有文字/证据图外发与模型用量。把 edit_brief 与 prompt_draft 原文交给用户，不要只回退出码或文件路径。
+`analyze --until prompt` 或 `run --plan-only` 成功返回 `phase=PLANNED`、`mode=PLAN_ONLY`、`edit_brief`（中文编辑简述）、`prompt_draft`（中文视频编辑 Prompt 草稿）、`user_answers`、`planning_calls`、`video=null`、`acceptance=PENDING`，退出码 0。全程不检查 Wan 生成配置与密钥，不冻结请求、不向 Wan 上传素材、不提交、不生成视频；百炼调用仍有文字/证据图外发与模型用量。把 edit_brief 与 prompt_draft 原文交给用户，不要只回退出码或文件路径。
 
 生成入口的配置预检仅校验配置来源、字段、端点、能力和同一快照的凭据存在性，通过后才绑定生成作业并准备素材。后续 `config-check --validated-config`、任务快照和冻结请求消费同一配置，不重新按项目路径选择。已有供应商提交只使用冻结配置等待/下载，不读取项目新配置。`SUBMISSION_UNKNOWN` 保留原意图，只能用原标识对账，不自动重发、不换账号或模型。
 
 正式配置为 `<PROJECT>/.video-edit/config.toml`；显式 `--config` 优先，无效不回落。只有旧 `wan.toml` 时返回 `CONFIG_MIGRATION_REQUIRED`，均无配置时返回 `CONFIG_REQUIRED`；空模板不再作为可生成默认值。`configure` 创建正式配置与不可变迁移报告（0600），不覆盖、不改旧文件、不取密钥、不联网；已知旧 `repair` 字段须批准后移除。用户已取消 27 元预算限制，新的正式配置不含 `budget`；旧不可变迁移报告中的 `budget` 仅是已取消字段的历史来源，保留原始证据，不重写、不作为活动限制。
+
+HappyWan 使用北京业务空间专属推理入口，不接受旧 legacy 入口；旧 DashScope 域名自2026-09-30起不支持新特性，来源见[官方地域说明](https://docs.bailian.console.aliyun.com/zh/model-studio/regions.md)。已有 legacy 配置需在同一文件明确迁移空间与推理入口，上传入口不变；之后两类模型仅切 model。
+
+同一正式配置的 `[wan] model` 是新作业模型开关：`wan3.0-video` / `wan3.0-video-prime` 保留原请求参数；`happywan` / `happywan-prime` 使用 HappyWan 参数，固定 `reference_task_type=auto` 与 MP4 输出，不发送配置中的 `seed` / `prompt_extend`。缺省模型为 `happywan-prime`；现存显式模型不被初始化默认值覆盖。HappyWan 显式 `duration` 为 `-1` 或 2–45 秒，不套用 Wan3 输入加输出不超过30秒的规则；编辑用途保留 `ratio=adaptive`、`duration=-1`，`auto` 不保证服务端实际选择的任务类型。
+
+正式配置允许直接编辑，新作业使用修改后的配置，不需重新 `configure` 或切换工作根。项目初始化/迁移报告仅留历史，不阻止新作业切换；作业内已有冻结报告仍核验原内部关系。预检到首次作业绑定前复核同一源字节，绑定后仅使用作业快照，修改项目配置不改变原作业。已提交等待核验冻结记录、凭据与当前可信端点，不要求新能力目录版本一致；能力目录升级仍可能阻断旧未提交的冻结请求，不自动重冻或重发。
 
 配置预检合法时，新的 `ConfigReadiness` 评估返回 `status=READY`、`reason_code=null`，不因任何金额、预算授权或执行证据阻断生成，也不新增费用审批或计费限制。`READY` 仅表示本地配置已校验，不构成收费生成授权；生成仍需现有显式生成指令和现有 policy。旧绑定中的 readiness 仅保留为历史诊断，不决定当前是否可生成；当前判断基于同一有效快照的新评估，原绑定不改写。冻结一致性、日志留痕、一次提交及未知提交原标识对账保护不变。
 
@@ -157,6 +163,6 @@ sh "<已安装Skill目录>/scripts/video_pipeline.sh" --project "<生成回执pr
 
 ## 音频与交付
 
-`[audio] use_wan_audio` 是唯一公开音频开关，默认 true：请求 Wan 音频并直接交付下载视频；false 请求无音频视频，下载后复制原音轨、视频不重编码并校验音视频包，缺音轨或时长、哈希、封装不符即停止。技术交付为 `DELIVERED/CHECKS_PASSED`，视觉状态仍 `NOT_REVIEWED`、验收仍 `PENDING`，技术完成不等于客户验收。
+`[audio] use_wan_audio` 是唯一公开音频开关，默认 true：请求 Wan 音频并直接交付下载视频；false 请求无音频视频，下载后复制原音轨、视频不重编码并校验音视频包，缺音轨或时长、哈希、封装不符即停止。HappyWan 编辑输出可能较源短约0.2秒，原音轨恢复仍保留一帧时长容差，超出即停止，不裁尾音或补帧。技术交付为 `DELIVERED/CHECKS_PASSED`，视觉状态仍 `NOT_REVIEWED`、验收仍 `PENDING`，技术完成不等于客户验收。
 
 运行细节见 [runtime.md](references/runtime.md)，模型节点约定见 [agent-prompts.md](references/agent-prompts.md)，引擎命令见 [engine-runtime.md](references/engine-runtime.md)。

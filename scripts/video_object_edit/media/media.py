@@ -288,7 +288,7 @@ def _working_video_geometry(path, basic):
 def _video_timing(index, tb, step, mode):
     fps = 1 / (step * tb)
     duration = float(len(index) * step * tb)
-    if not 16 <= fps <= 60 or not 1 <= duration <= (15 if mode in {'generate', 'source'} else 30):
+    if not 16 <= fps <= 60 or not 1 <= duration <= 45:
         _fail('RESOURCE_LIMIT', 'unsupported duration or presentation fps')
     return {'pts_index': index, 'pts': [f['pts'] for f in index],
             'time_base': [tb.numerator, tb.denominator], 'origin_pts': index[0]['pts'],
@@ -407,7 +407,7 @@ def _input_probe(path, kind):
     index, tb, step = _pts_index(path)
     fps = 1 / (step * tb)
     duration = float(len(index) * step * tb)
-    if not 16 <= fps <= 60 or not 1 <= duration <= 30:
+    if not 16 <= fps <= 60 or not 1 <= duration <= 45:
         _fail('RESOURCE_LIMIT', 'unsupported duration or presentation fps')
     audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
     info.update({'sar': [sar.numerator, sar.denominator], 'rotation': rotation, 'color': color,

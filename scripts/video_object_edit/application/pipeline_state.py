@@ -187,7 +187,7 @@ class JobSpec:
     mode: str | None = None
 
     @classmethod
-    def from_dict(cls, data: dict) -> JobSpec:
+    def from_dict(cls, data: dict, *, config_is_frozen=False) -> JobSpec:
         legacy = 'mode' not in data
         allowed = _SPEC_FIELDS | {'generated'} if legacy else set(_SPEC_FIELDS)
         _fields(data, allowed, {'project', 'source', 'product', 'target', 'request_ref'})
@@ -204,7 +204,11 @@ class JobSpec:
                 continue
             if not isinstance(value, str):
                 raise VideoEditError('UNSAFE_PATH', 'Job path fields must be absolute path strings')
-            paths[field] = _path(value, directory=field == 'project')
+            if field == 'config' and config_is_frozen:
+                state._task_path(value)
+                paths[field] = Path(value)
+            else:
+                paths[field] = _path(value, directory=field == 'project')
         target = data['target']
         if not isinstance(target, str):
             raise VideoEditError('INVALID_DATA', 'Target must be public descriptive text')
@@ -320,7 +324,7 @@ def validate_policy(policy: dict, *, spec: JobSpec, manifest: dict, config: dict
         raise VideoEditError('INVALID_CONTEXT', 'Policy requires a JobSpec and runtime manifest/config objects')
     non_secret(manifest)
     non_secret(config)
-    spec = JobSpec.from_dict(spec.to_dict())
+    spec = JobSpec.from_dict(spec.to_dict(), config_is_frozen=True)
     result = _normalize_policy(policy)
     if result['project'] != str(spec.project):
         raise VideoEditError('POLICY_BINDING_MISMATCH', 'Consent belongs to a different project')
@@ -354,7 +358,7 @@ def validate_vision_consent(policy: dict, *, spec: JobSpec, manifest: dict) -> d
     if not isinstance(spec, JobSpec) or not isinstance(manifest, dict):
         raise VideoEditError('INVALID_CONTEXT', 'Consent requires a JobSpec and runtime manifest object')
     non_secret(manifest)
-    spec = JobSpec.from_dict(spec.to_dict())
+    spec = JobSpec.from_dict(spec.to_dict(), config_is_frozen=True)
     result = _normalize_policy(policy)
     if result['project'] != str(spec.project):
         raise VideoEditError('POLICY_BINDING_MISMATCH', 'Consent belongs to a different project')

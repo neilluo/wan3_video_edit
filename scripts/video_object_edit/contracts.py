@@ -142,7 +142,7 @@ class WanConfig(StrictModel):
     inference_base_url: str = ''
     upload_base_url: str = ''
     endpoint_profile: Literal['workspace', 'legacy'] = 'workspace'
-    model: Literal['wan3.0-video', 'wan3.0-video-prime'] = 'wan3.0-video-prime'
+    model: Literal['wan3.0-video', 'wan3.0-video-prime', 'happywan', 'happywan-prime'] = 'happywan-prime'
     resolution: Literal['480P', '720P', '1080P'] = '720P'
     ratio: Literal['adaptive', '16:9', '9:16', '1:1', '4:3', '3:4'] = 'adaptive'
     duration: int = -1
@@ -158,12 +158,12 @@ class WanConfig(StrictModel):
             raise ValueError('api_key_env must be an environment variable name')
         return value
 
-    @field_validator('duration')
-    @classmethod
-    def duration_range(cls, value):
-        if value != -1 and not 1 <= value <= 15:
-            raise ValueError('duration must be -1 or 1..15 seconds')
-        return value
+    @model_validator(mode='after')
+    def duration_range(self):
+        minimum, maximum = (2, 45) if self.model in {'happywan', 'happywan-prime'} else (1, 15)
+        if self.duration != -1 and not minimum <= self.duration <= maximum:
+            raise ValueError(f'duration must be -1 or {minimum}..{maximum} seconds for {self.model}')
+        return self
 
     @field_validator('inference_base_url', 'upload_base_url')
     @classmethod

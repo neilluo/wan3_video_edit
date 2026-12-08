@@ -43,7 +43,7 @@
 
 意图、带图理解与 TEST_RESPONDER 均用 strict JSON Schema；编辑理解另加 /42 本地合同、证据与答案校验，TEST_RESPONDER 独立校验当前推荐；测试推荐、原问题与证据复核、同题答案消费及恢复推进在同一可重入作业锁内完成，不能把旧问题的选项 ID 串用到新问题。不接受数组包裹或补齐缺失字段。请求无工具、SDK/HTTP 重试为零、显式关闭思考，不追加修正调用。公开同步单次接口内部用 AsyncOpenAI 和异步 HTTP 传输，绝对总 deadline 从请求准备开始，覆盖 DNS、连接、上传、等待和完整响应读取；DNS 使用 pycares 公共 Channel 接口（event_thread=false、tries=1），仅替换本次独占事件循环的 getaddrinfo，并在 finally 恢复、取消查询、移除读写监听/定时器及关闭 channel，不走 asyncio 的阻塞 DNS 线程池；TLS 握手前的已连接流由当前传输明确持有；start_tls 的 BaseException（含取消）先关闭底层流再抛原异常，尚无 response 时也会清理。此处仅对所拥有的 HTTPX/httpcore 锁定版本连接池做必要窄适配，不改依赖源码或全局 backend；verify、原 URL/Host/SNI、禁 redirect 和零重试保持。每次传输操作及分块读取收紧到剩余预算，耗尽时取消当前 await、关闭本地流/client，无后台线程继续请求，不接受迟到响应。90/120 秒总额度及原 token 上限不变。有限 JSON/哈希/Base64 同步准备和解析不能由 Python 异步取消抢占，但计入总时限并在网络前/结果接受前检查，超时不外发或接受结果。pycares 的库内部延迟资源释放线程只释放已取消的 channel，不继续 DNS/HTTP 查询，也不阻塞本次事件循环退出；不宣称进程完全没有库内部线程。取消本地等待不保证供应商撤销已收到的请求。HTTP 400/429/5xx 的 APIStatusError 只提取已知且过滤后的 request ID，缺失为 null；不记录异常 body 或 headers 整体。当前北京业务空间的 Qwen4 strict JSON Schema 已在真实意图、理解与测试推荐调用中验证；原生多图在线接收另有技术验证；请求不显式传 `detail`，`high` 为官方默认，不据此保证服务端像素处理或视觉效果。其他区域的供应商支持和成片效果不据此保证。响应模型、usage 与视觉语义仍分别核对，未知用量保持 null。PipelineLogger 记录真实 HTTP 耗时、请求/响应 ID 和 input/output/total/cache/thinking tokens，未知为 null；缓存重放不追加 API 计费事件，不记录请求头、Base64 或 SDK 整对象。三日志职责不变。
 
-Wan 冻结、永久意图、锁/状态、至多一次视频 POST 与 UNKNOWN 原标识对账仍归 wan；上传策略/OSS、异步视频 POST、查询和下载的真实 HTTP 在 bailian_video。聊天格式或重试不用于视频；config.toml 模板与能力目录及生成哈希语义不变。不声称 provider exactly-once。
+Wan 冻结、永久意图、锁/状态、至多一次视频 POST 与 UNKNOWN 原标识对账仍归 wan；上传策略/OSS、异步视频 POST、查询和下载的真实 HTTP 在 bailian_video。聊天格式或重试不用于视频；新作业按 config.toml 的模型选择 Wan3 或 HappyWan 参数；作业配置快照和一次提交保护不变，已提交恢复不以新目录版本重验旧快照。不声称 provider exactly-once。
 
 ## Prompt-only 外发与取消
 
@@ -158,7 +158,10 @@ sh "<ENTRY>" --project "<PROJECT>" prompt-tests --cases "<外部清单JSON>" \
 
 - 正式路径是 `<PROJECT>/.video-edit/config.toml`。显式 `--config` 优先，无效即停；正式配置不存在但有 `wan.toml` 报 `CONFIG_MIGRATION_REQUIRED`，均不存在报 `CONFIG_REQUIRED`。示例模板仅供初始化，不作为运行默认。
 - `configure --from-config` 本地校验后创建正式配置及 `configuration-report.json`（0600、create-only）；内容/来源/报告冲突即停，原文件不改。旧 `repair` 仅支持已知字段且须 `--approve-legacy-repair`；用户已取消 27 元预算，新的正式配置不含 `budget`。旧不可变迁移报告中的 `budget` 及来源哈希仅保留为已取消字段的历史证据，不重写、不作为活动限制；未知字段仍报配置错误。
-- `ValidatedConfig` 固定来源文件哈希、能力目录哈希、有效快照和本地 `ConfigReadiness` 诊断。预检、关联与 task 快照用同一个 fingerprint；冻结前来源变动即停，不静默重算。
+- HappyWan仅接受已核实的workspace推理入口；旧legacy配置需在同一文件迁移到用户明确的北京业务空间，上传入口保持。旧域名不支持新特性的依据为[官方地域说明](https://docs.bailian.console.aliyun.com/zh/model-studio/regions.md)，不能用旧Wan3成功推断HappyWan可用。
+- 同一 config.toml 的 `[wan] model` 可直接切换 `wan3.0-video` / `wan3.0-video-prime` / `happywan` / `happywan-prime`，默认 HappyWan Prime；不需重新初始化，旧项目迁移报告不再约束新作业。HappyWan 使用专用参数规则，固定 `reference_task_type=auto` 与 MP4，不发送 `seed` / `prompt_extend`；Wan3仍发送原七参数。HappyWan `duration=-1` 或2–45秒，不套Wan3输入加输出不超过30秒的限制；编辑用途保留adaptive/-1，auto不保证服务端实际模式。
+- `ValidatedConfig` 固定来源文件哈希、能力目录哈希、有效快照和本地 `ConfigReadiness` 诊断。预检、关联与 task 快照用同一个 fingerprint；紧邻首次作业绑定前来源变动即停，不静默重算；绑定后不回读项目配置源。冻结的旧迁移报告仍按其自身记录核验，不改写。
+- 已提交恢复使用原快照、凭据与当前可信端点，不要求能力目录版本一致。冻结请求仍保留完整目录哈希，升级可能阻断旧未提交冻结请求，不重冻、不自动重发。
 - 配置来源、字段、端点/能力和凭据校验通过时，新的评估返回 `status=READY`、`reason_code=null`；不因任何金额、预算授权或执行证据拒绝生成，不新增费用审批或计费限制。`READY` 仅表示本地配置已校验，不构成收费生成授权；仍沿用现有显式生成指令和现有 policy。已提交的等待/下载不受新配置影响。
 - 旧绑定中的 readiness 仅保留为历史诊断，不决定当前是否可生成。当前使用同一有效快照的新评估，旧绑定及历史哈希不改写；冻结一致性、日志留痕、一次提交与未知提交原标识对账仍须满足。
 - `repair-config` 只为有完整 config-check 失败和未冻结证据的生成作业追加一次 `generation-config-revision-1.json`，原 spec/关联/Plan/Prompt/素材/标识和历史哈希全部保留。缺文件本身不是未提交证据；冻结/提交、证据不足或未绑定修订均停止。原事故作业的修订需另获批准。
@@ -183,7 +186,7 @@ sh "<ENTRY>" --project "<PROJECT>" prompt-tests --cases "<外部清单JSON>" \
 
 素材按字节哈希登记。FrameID 是素材 SHA256 与真实 PTS 的组合，时间为 `(pts - origin_pts) * time_base`；静态参考图没有视频时间。prepare 先保存 `source_input` / `reference_input` 原件，再自动制作并登记 `source` / `reference` 工作素材；不覆写或静默裁剪原片。原始绑定与工作素材哈希分别保留在 analysis-materials 和 input_provenance 中；Plan/FrameID 使用实际工作素材与其解码 PTS，来源记录保留原始时间基准。
 
-normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用，不再次 probe。内部域仍为实际 MP4/H.264 视频与不透明 JPEG/PNG 图片；源工作视频按 source 域的 1–15 秒、16–60fps 及既有大小、尺寸、旋转、SAR 与色彩要求校验。输入格式适配不取消这些内部约束。
+normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用，不再次 probe。内部域仍为实际 MP4/H.264 视频与不透明 JPEG/PNG 图片；本地 source 域为1–45秒、16–60fps及既有大小、尺寸、旋转、SAR与色彩要求；生成前及提交实探按模型校验，Wan3为1–15秒/16–60fps，HappyWan为2–45秒/24–60fps。HappyWan输出探测允许45秒，Wan3下载输出仍限30秒；视频100MiB、图片20MiB限制保持，长视频采样技术支持不等于语义验收。输入格式适配不取消这些内部约束。
 
 源视频完整真实 PTS 索引保留在 metadata。prepare 不再每秒预抽源帧，只先登记完整参考图帧，不再写旧 `pending_frame_batches` / `initial_batch_limit`。源 PNG 由后续编辑理解或 inspect 按需抽取并登记；这不等于不看原视频，理解阶段仍全量解码统计 RGB 分组，再选择源帧供模型阅读。RGB 相等只证明对应解码像素相等，不证明所有语义、动作或真实镜头已被理解。
 

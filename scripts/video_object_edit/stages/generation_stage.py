@@ -58,14 +58,12 @@ class GenerationService:
         return manifest, config
 
     def _generation_config(self):
-        from video_object_edit.engine.configuration import verify_config_source
         store = self.store
         existing = _read(store.task / 'config.snapshot.json')
         if existing is not None:
             store.require_bound(store.task / 'config.snapshot.json')
             return existing
         validated, record = self.store.generation_config_binding()
-        verify_config_source(validated)
         self._call('config-check', '--validated-config', record, '--task', str(store.task))
         for name in ('config.snapshot.json', 'generation-config.json'):
             store.bind(store.task / name)
@@ -259,10 +257,7 @@ class GenerationService:
             store.set_phase('RECONCILE')
             _fail('SUBMISSION_UNKNOWN')
         if not submission:
-            from video_object_edit.engine.configuration import verify_config_source
             validated, _ = self.store.generation_config_binding()
-            if self.frozen_request() is None:
-                verify_config_source(validated)
             existing_config = _read(store.task / 'config.snapshot.json')
             if existing_config is not None and state.fingerprint(existing_config) != validated.fingerprint:
                 _fail('CHECKPOINT_MISMATCH')

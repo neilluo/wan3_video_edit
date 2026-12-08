@@ -232,16 +232,14 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
                 existing_task = Path(cp['task_path']) if cp.get('task_path') else None
                 if not _generation_committed(existing_task, cp['phase']):
                     for name, digest in saved['input_hashes'].items():
-                        if state.hash_file(data[name]) != digest:
+                        if name != 'config' and state.hash_file(data[name]) != digest:
                             _fail('CHECKPOINT_MISMATCH')
             task = Path(cp['task_path']) if cp and cp.get('task_path') else None
             if data.get('mode') == 'GENERATE' and not _generation_committed(task, cp['phase'] if cp else 'CREATED'):
-                from video_object_edit.engine.configuration import verify_config_source
                 if cp is not None:
                     validated = load_bound_generation_config(job, cp)
                 if validated is None:
                     _fail('CONFIG_PREFLIGHT_REQUIRED')
-                verify_config_source(validated)
             logger = _job_logger(job)
             if not _generation_committed(task, cp['phase'] if cp else 'CREATED'):
                 cached_intent = _read(job.root / 'edit-intent.json')
@@ -268,7 +266,7 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
                     name: Path(data[name]) if data[name] is not None else None
                     for name in ('project', 'source', 'product', 'config', 'policy')}})
             else:
-                spec = JobSpec.from_dict(data)
+                spec = JobSpec.from_dict(data, config_is_frozen=cp is not None and data.get('mode') == 'GENERATE')
             if isinstance(engine, EngineCLI):
                 engine.logger = logger
             cp = cp or {'phase': 'CREATED', 'artifacts': {}}
@@ -278,8 +276,11 @@ def _run_job(spec, vision_client=None, engine_client=None, semaphore=None, choic
             controller = _job_controller(store, engine, vision_client, semaphore, choice=choice)
             decisions = controller.decisions
             if _read(job.root / 'spec.json') is None:
+                if validated is not None:
+                    from video_object_edit.engine.configuration import verify_config_source
+                    verify_config_source(validated)
                 store.write_job('spec.json', {'spec': spec.to_dict(), 'input_hashes': {
-                    name: state.hash_file(str(getattr(spec, name)))
+                    name: validated.source_file_sha256 if name == 'config' else state.hash_file(str(getattr(spec, name)))
                     for name in ('source', 'product', 'config', 'policy') if getattr(spec, name)}})
             if validated is not None:
                 store.write_job('generation-config.json', validated.to_dict())
@@ -530,11 +531,11 @@ def _run_generate(spec, vision_client=None, engine_client=None, semaphore=None):
                     _fail('CONFIRMED_PLAN_REQUIRED')
                 data = GenerateSpec.from_dict(data).to_dict()
                 job_spec = JobSpec.from_dict(_generate_job_data(data, confirmed))
-                saved = {'spec': job_spec.to_dict(), 'input_hashes': {
-                    name: state.hash_file(str(getattr(job_spec, name)))
-                    for name in ('source', 'product', 'config', 'policy') if getattr(job_spec, name)}}
                 if validated is None:
                     _fail('CONFIG_PREFLIGHT_REQUIRED')
+                saved = {'spec': job_spec.to_dict(), 'input_hashes': {
+                    name: validated.source_file_sha256 if name == 'config' else state.hash_file(str(getattr(job_spec, name)))
+                    for name in ('source', 'product', 'config', 'policy') if getattr(job_spec, name)}}
                 effective = {
                     'config_fingerprint': validated.fingerprint,
                     'policy_fingerprint': _effective_policy_fingerprint(
@@ -623,7 +624,7 @@ def _restore_generate_records(job, cp, data):
     task = Path(cp['task_path']) if cp.get('task_path') else None
     if not _generation_committed(task, cp['phase']):
         for name, digest in hashes.items():
-            if state.hash_file(saved['spec'][name]) != digest:
+            if name != 'config' and state.hash_file(saved['spec'][name]) != digest:
                 _fail('CHECKPOINT_MISMATCH')
         current_policy_fp = _effective_policy_fingerprint(saved['spec'].get('policy'), job.project)
         if current_policy_fp != association.get('policy_fingerprint'):
@@ -636,9 +637,7 @@ def _restore_generate_input(job: PipelineJob, cp: dict, data: dict) -> tuple[Con
     validated = None
     task = Path(cp['task_path']) if cp.get('task_path') else None
     if not _generation_committed(task, cp['phase']):
-        from video_object_edit.engine.configuration import verify_config_source
         validated = load_bound_generation_config(job, cp)
-        verify_config_source(validated)
         if _read(job.root / 'generation-config-revision-1.json') is None:
             if validated.fingerprint != association['config_fingerprint']:
                 _fail('CHECKPOINT_MISMATCH')
@@ -674,10 +673,9 @@ def _configuration_repair_evidence(job, cp, confirmed, association):
     if cp['phase'] != 'PLANNED' or not cp.get('task_path'):
         _fail('CONFIG_REPAIR_EVIDENCE_REQUIRED')
     task = Path(cp['task_path'])
-    from video_object_edit.engine.configuration import _normalize_config, _snapshot
-    template_fingerprint = state.fingerprint(_snapshot(_normalize_config({})))
     saved = read_bound_job_record(job, cp, 'spec.json')
-    if saved['spec']['config'] is not None or association['config_fingerprint'] != template_fingerprint:
+    historical_template = '5e1a39cec1f72a10e25a884334515e3bb7222df1f7ab59ed100b04b27c9d67ab'
+    if saved['spec']['config'] is not None or association['config_fingerprint'] != historical_template:
         _fail('CONFIG_REPAIR_EVIDENCE_REQUIRED')
     forbidden = ('config.snapshot.json', 'generation-config.json', 'request.json', 'request-binding.json',
                  'generation-intent.json', 'submission.json', 'result.json')
@@ -844,7 +842,7 @@ def main(argv=None):
     analyze.add_argument('--until', choices=tuple(_UNTIL_ORDER), default='prompt')
     analyze.add_argument('--request-ref')
     prompt_tests = sub.add_parser('prompt-tests', allow_abbrev=False,
-                                  help='并行运行鞋盒、香水、锅三组 Prompt-only 业务测试，不调用 Wan3')
+                                  help='并行运行鞋盒、香水、锅三组 Prompt-only 业务测试，不调用视频生成模型')
     prompt_tests.add_argument('--project', required=True, help='技能发布目录之外的私有工作根（绝对路径）')
     prompt_tests.add_argument('--cases', required=True, help='显式 JSON 清单；相对素材路径以清单父目录为准')
     prompt_tests.add_argument('--run-id', help='本次唯一运行标识；省略时创建新 UUID')

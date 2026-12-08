@@ -97,6 +97,8 @@ def _generation_capability(config, capabilities):
     if not isinstance(wan["api_key_env"], str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", wan["api_key_env"]):
         _fail("CONFIG_INVALID", "Credential reference must name an environment variable.")
     cap = capabilities.get("models", {}).get(wan["model"], {}).get(wan["region"])
+    if wan["model"] in HAPPYWAN_MODELS and wan["endpoint_profile"] != "workspace":
+        _fail("ENDPOINT_NOT_VERIFIED", "HappyWan requires the verified workspace inference endpoint.", 3)
     if not cap or wan["resolution"] not in cap["allowed_resolutions"]:
         _fail("MODEL_NOT_SUPPORTED", "Model/resolution is not in the verified capability matrix.", 3)
     if wan["ratio"] not in capabilities["allowed_ratios"]:
@@ -109,11 +111,42 @@ def _generation_capability(config, capabilities):
 
 
 _MIN_INPUT_SECONDS = 1
+HAPPYWAN_MODELS = {"happywan", "happywan-prime"}
 
 
-def _check_output_duration(output, cap, input_seconds):
-    if type(output) is not int or (output != -1 and not 2 <= output <= min(30, cap["max_total_seconds"]) - input_seconds):
-        _fail("CONFIG_INVALID", "Input plus output exceeds the duration limit.")
+def _check_input_video(asset, wan, cap):
+    duration = _seconds(asset)
+    fps = asset.get("metadata", {}).get("fps")
+    happywan = wan["model"] in HAPPYWAN_MODELS
+    lower = cap["min_input_seconds"] if happywan else _MIN_INPUT_SECONDS
+    upper = cap["max_input_seconds"] if happywan else min(15, cap["max_input_seconds"])
+    minimum_fps = cap["min_input_fps"] if happywan else 16
+    maximum_fps = cap["max_input_fps"] if happywan else 60
+    if not lower <= duration <= upper:
+        _fail("ASSET_INVALID", f"Source video for {wan['model']} must be {lower}..{upper} seconds.")
+    if (isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(fps)
+            or not minimum_fps <= fps <= maximum_fps):
+        _fail("ASSET_INVALID", f"Source video for {wan['model']} must be {minimum_fps}..{maximum_fps} fps.")
+    return duration
+
+
+def _check_output_duration(output, cap, input_seconds, model):
+    maximum = cap["max_output_seconds"] if model in HAPPYWAN_MODELS else min(30, cap["max_total_seconds"]) - input_seconds
+    if type(output) is not int or (output != -1 and not 2 <= output <= maximum):
+        _fail("CONFIG_INVALID", "Output duration is outside the selected model's supported range.")
+
+
+def _wan3_parameters(wan):
+    return {field: copy.deepcopy(wan[field]) for field in PARAMETERS}
+
+
+def _happywan_parameters(wan):
+    return {**{field: copy.deepcopy(wan[field]) for field in ("resolution", "ratio", "duration", "audio", "watermark")},
+            "reference_task_type": "auto", "output_format": "mp4"}
+
+
+PARAMETER_BUILDERS = {"wan3.0-video": _wan3_parameters, "wan3.0-video-prime": _wan3_parameters,
+                      "happywan": _happywan_parameters, "happywan-prime": _happywan_parameters}
 
 
 def compile_request(config, plan, assets, capabilities):
@@ -124,10 +157,8 @@ def compile_request(config, plan, assets, capabilities):
     source, reference = assets.get("source"), assets.get("reference")
     if not source or not reference or source.get("kind") != "video" or reference.get("kind") != "image":
         _fail("ASSET_INVALID", "Exactly one registered source video and product image are required.")
-    duration = _seconds(source)
-    if not _MIN_INPUT_SECONDS <= duration <= min(15, cap["max_input_seconds"]):
-        _fail("ASSET_INVALID", "Reference video is outside the input duration limit.")
-    _check_output_duration(wan["duration"], cap, duration)
+    duration = _check_input_video(source, wan, cap)
+    _check_output_duration(wan["duration"], cap, duration, wan["model"])
     from video_object_edit.contracts import VideoEditError, validate_frozen_plan
     try:
         validate_frozen_plan(plan)
@@ -145,7 +176,7 @@ def compile_request(config, plan, assets, capabilities):
     return {"model": wan["model"], "input": {"prompt": prompt, "media": [
         {"type": "reference_video", "url": "asset://source"},
         {"type": "reference_image", "url": "asset://reference"}]},
-        "parameters": {field: copy.deepcopy(wan[field]) for field in PARAMETERS}}
+        "parameters": PARAMETER_BUILDERS[wan["model"]](wan)}
 
 
 # Persistence uses the frozen sibling state API; paths never come from a URL.
@@ -282,7 +313,7 @@ def validate_configuration(config, capabilities):
         _fail("CONFIG_INVALID", "The wan-capabilities/1.0 catalogue version must be a YYYY-MM-DD date.")
     cap = _generation_capability(config, capabilities)
     # Reject choices that cannot work even for the shortest supported input.
-    _check_output_duration(config["wan"]["duration"], cap, _MIN_INPUT_SECONDS)
+    _check_output_duration(config["wan"]["duration"], cap, _MIN_INPUT_SECONDS, config["wan"]["model"])
 
 
 def _ensure_not_submitted(task):
@@ -329,13 +360,12 @@ def freeze_request(task):
             _fail("MODE_NOT_GENERATE", "Only GENERATE tasks may freeze a generation request.", 3)
         _ensure_not_submitted(task)
         if not _path(task, 'request.json').exists() and not _path(task, 'request-binding.json').exists():
-            from video_object_edit.engine.configuration import validated_config_from_dict, verify_config_source
+            from video_object_edit.engine.configuration import validated_config_from_dict
             if not _path(task, 'generation-config.json').exists():
                 _fail('CONFIG_PREFLIGHT_REQUIRED', '首次冻结需要已验证的生成配置绑定。', 3)
             validated = validated_config_from_dict(_read(task, 'generation-config.json'))
             if _hash(_read(task, 'config.snapshot.json')) != validated.fingerprint:
                 _fail('CONFIG_SNAPSHOT_MISMATCH', '冻结配置与预检快照不一致。', 3)
-            verify_config_source(validated)
         manifest, cfg, caps, request, bindings = _inputs(task)
         now = _now()
         frozen = _freeze_request(task, manifest, request, bindings, now)
@@ -361,10 +391,13 @@ def _provider_id(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,127}", value) is not None
 
 
-def _probe_asset(task, asset):
+def _probe_asset(task, asset, config, capabilities):
     from video_object_edit.media.media import probe
-    probe(str(_path(task, asset["path"])), kind="video" if asset["kind"] == "video" else "image",
-          mode="generate")
+    metadata = probe(str(_path(task, asset["path"])), kind="video" if asset["kind"] == "video" else "image",
+                     mode="generate")
+    if asset["kind"] == "video":
+        cap = _generation_capability(config, capabilities)
+        _check_input_video({"metadata": metadata}, config["wan"], cap)
 
 
 def submit(task):
@@ -396,7 +429,7 @@ def submit(task):
         if not pair.get("upload_hosts") and not pair.get("upload_service_domains"):
             _fail("ENDPOINT_NOT_VERIFIED", "Region lacks a trusted upload host source: no vendor-verified exact host and no audited OSS service domain; never infer one.", 3)
     for name in ("source", "reference"):
-        _probe_asset(task, manifest["assets"][name])
+        _probe_asset(task, manifest["assets"][name], cfg, caps)
 
     def check_binding():
         # Caller holds the task lock. Compare logical requests, never OSS wire URLs.
@@ -563,14 +596,18 @@ def _batch_change(task, batch, *, attempt=False, refresh=False, **updates):
         batch.update(saved)
 
 
-def _validate_download(path):
+def _validate_download(path, model):
     from video_object_edit.media.media import probe
-    return probe(str(path), kind="video", mode="offline")
+    metadata = probe(str(path), kind="video", mode="offline")
+    maximum = 45 if model in HAPPYWAN_MODELS else 30
+    if metadata["duration"] > maximum:
+        _fail("DOWNLOAD_INVALID", "Output video exceeds the selected model's duration limit.")
+    return metadata
 
 
-def _publish_download(task, temporary, batch):
+def _publish_download(task, temporary, batch, model):
     from video_object_edit.storage.state import locked, register_asset
-    metadata = _validate_download(temporary)  # Complete decode/probe before publication.
+    metadata = _validate_download(temporary, model)  # Complete decode/probe before publication.
     with Path(temporary).open("rb") as stream:
         published_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     _batch_change(task, batch, published_sha256=published_hash)
@@ -590,7 +627,7 @@ def _publish_download(task, temporary, batch):
     return record
 
 
-def _existing_raw(task, batch):
+def _existing_raw(task, batch, model):
     from video_object_edit.storage.state import locked, register_asset
     target = _path(task, "generated/raw.mp4")
     if not target.exists():
@@ -607,7 +644,7 @@ def _existing_raw(task, batch):
         # A crash between no-clobber publish and manifest fsync must not redownload.
         if digest != batch.get("published_sha256"):
             _fail("ASSET_CHANGED", "Unregistered raw has no matching durable publication fingerprint.", 3)
-        metadata = _validate_download(target)
+        metadata = _validate_download(target, model)
         with locked(task):
             asset = register_asset(task, str(target), kind="video", metadata={**metadata, "asset_id": "raw"})
     _batch_change(task, batch, completed=True)
@@ -652,7 +689,7 @@ def _download(client, task, submission, key, url, batch, deadline):
             if hop['status'] != 200:
                 continue
             temporary = hop['temporary']
-            return _publish_download(task, temporary, batch)
+            return _publish_download(task, temporary, batch, submission["wan"]["model"])
         except _ObservationTimeout:
             raise
         except Exception as error:
@@ -688,7 +725,7 @@ def wait(task, *, request_ref=None, batch_id=None, timeout_s=1800):
         _unavailable(batch_id, "Provider task/result 24-hour lifetime elapsed; no new generation is started.")
     batch = _start_batch(task, request_ref, batch_id)
     try:
-        asset = _existing_raw(task, batch)
+        asset = _existing_raw(task, batch, submission["wan"]["model"])
         if asset is not None:
             return {"phase": "DOWNLOADED", "provider_task_id": submission["provider_task_id"],
                     "batch_id": batch["batch_id"], "asset": asset}

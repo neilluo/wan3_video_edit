@@ -29,7 +29,7 @@
 
 不提供导入生成视频、repair、verify、export 或任务脚本入口。doctor 的 offline 只是不要求生成凭据的自检模式。
 
-doctor 不允许覆盖已选择配置；改变非秘密参数须准备明确配置文件并用 configure 初始化。已提交任务不接受换账号、模型、素材、入口或配置。
+doctor 不允许覆盖已选择配置。configure 仅首次初始化，日常可直接编辑同一 config.toml 的 model 及非秘密参数，新作业预检并冻结新选择；项目历史迁移报告不决定当前选择。已绑定作业只核验自身配置快照，不回读配置源。已提交任务不接受换账号、模型、素材、入口或配置，doctor 的 config-snapshot 校验原快照内部一致性与当前可信端点，不要求当前能力目录版本一致。
 
 ## 模式门槛
 
@@ -44,7 +44,7 @@ doctor 不允许覆盖已选择配置；改变非秘密参数须准备明确配�
 
 prepare 接受自包含的主流视频与静态图片，先保存 `source_input` / `reference_input` 原件，再自动制作 `source` / `reference` 工作素材；原件不覆写。工作视频为实际 MP4/H.264，工作图片为不透明 JPEG/PNG，透明图白底展平、兼容 H.264 容器优先无损换封装。`input_provenance` 保留原件哈希、转换方式与视频时间来源。
 
-normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用，不再次 probe。源工作视频在准备阶段即按 source 域 16–60fps、1–15 秒及既有大小、尺寸、旋转、SAR、色彩要求检查，内部 MP4/H.264 与不透明 JPEG/PNG 域不取消；未知解码器、HDR、无法保留时序的 VFR、多主视频流、多帧图像停止，不自动安装依赖或默取首帧。生成阶段仍核对 1 秒至 15 秒与能力目录上限的较小值，超限报 `ASSET_INVALID`。
+normalizer 严格校验工作素材后输出 `metadata`，prepare 直接复用，不再次 probe。源工作视频在准备阶段按本地 source 域 16–60fps、1–45 秒及既有大小、尺寸、旋转、SAR、色彩要求检查，内部 MP4/H.264 与不透明 JPEG/PNG 域不取消；未知解码器、HDR、无法保留时序的 VFR、多主视频流、多帧图像停止，不自动安装依赖或默取首帧。生成前和提交实探均核对模型能力：Wan3 为1–15秒、16–60fps，HappyWan为2–45秒、24–60fps，超限报 `ASSET_INVALID`，不裁剪或强制变更fps。输出探测允许45秒，视频100MiB与图像20MiB资源限制保持。
 
 FrameID 是工作素材 SHA256 加真实 PTS，静态参考图没有视频时间。源完整真实 PTS 索引仍在 metadata；prepare 只先登记完整参考图帧，不再每秒预抽源 PNG，也不写旧 `pending_frame_batches` / `initial_batch_limit`。源 PNG 由后续理解或 inspect 按需登记，理解仍全量解码统计 RGB 分组，不等于不看原视频。源素材字节与预览字节分别绑定，原生解码与预览缩放不是同一种证据。
 
@@ -74,7 +74,7 @@ request-binding.json 绑定素材、Plan、配置与能力目录，键为 `asset
 
 ## 输出与音频
 
-等待成功只登记下载视频。流水线按公开 `[audio] use_wan_audio` 交付：true 使用供应商音频；false 复制源音轨且视频不重编码，再比较音视频数据包。
+等待成功只登记下载视频。流水线按公开 `[audio] use_wan_audio` 交付：true 使用供应商音频；false 复制源音轨且视频不重编码，再比较音视频数据包。HappyWan可能较源短约0.2秒；仍以一帧为时长容差，超出停止，不截尾或使用 shortest 绕过全包一致性检查。
 
 `completed` / `DELIVERED` 只表示技术交付，视觉状态仍 `NOT_REVIEWED`、验收仍 `PENDING`。不能由合法数据结构、帧数或哈希推断实际编辑质量。
 

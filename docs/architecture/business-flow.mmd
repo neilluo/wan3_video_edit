@@ -21,7 +21,7 @@ flowchart TB
     contract["保存独立编辑合同<br/>改哪个、怎么改、哪些不变"]
     understanding_stop{"停在 understanding？"}
     understanding_done(["返回 UNDERSTOOD + 编辑合同<br/>没有 Prompt、没有 Wan 上传/生成"])
-    compile["④ 确定性编译中文编辑简述与 Wan3 Prompt<br/>冻结 Plan、素材与证据绑定"]
+    compile["④ 确定性编译中文编辑简述与视频编辑 Prompt<br/>冻结 Plan、素材与证据绑定"]
     generate_mode{"作业冻结模式"}
     prompt_done(["返回 PLANNED + 中文 Prompt<br/>明确只看 Prompt：analyze 默认到此停止"])
     explicit["后来明确「生成视频吧」<br/>video_pipeline.sh generate --analysis-id 原分析 request_ref<br/>核验并复用原 Plan / Prompt"]
